@@ -96,7 +96,7 @@ export {
   LockUnavailableError,
 } from './errors';
 export { Mutex, FileLock, processInBatches, debounce, throttle, MemoryMonitor } from './utils';
-export { DiskFileSource, createFileSource, createDiskFileSource, toFileSource } from './file-source';
+export { DiskFileSource, createFileSource, createDiskFileSource, toFileSource, FILE_SOURCE_VERSION, MAX_SOURCE_FILE_SIZE_BYTES } from './file-source';
 export type { FileSource, FileSourceStat, FileSourceDirent, FileSourceDescriptor, FileSourceEntryKind, FileSourceBoundedRead, FileSourceWorktree, FileSourceListing } from './file-source';
 export type { WatchOptions, PendingFile } from './sync';
 export { FileWatcher, MCPServer } from './lazy-engine';

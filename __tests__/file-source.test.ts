@@ -219,6 +219,12 @@ async function indexWith(projectRoot: string, fileSource?: FileSource): Promise<
 }
 
 describe('FileSource', () => {
+  it('exports the contract version and the default read bound', async () => {
+    const api = await import('../src');
+    expect(api.FILE_SOURCE_VERSION).toBe(1);
+    expect(api.MAX_SOURCE_FILE_SIZE_BYTES).toBe(4 * 1024 * 1024);
+  });
+
   it('DiskFileSource answers as fs does, by project-relative path', () => {
     const dir = tempDir('codegraph-disk-source-');
     writeProject(dir, { 'a/b.ts': 'export const b = 1;\n' });

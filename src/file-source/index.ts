@@ -34,6 +34,22 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { readBoundedSource, readBoundedSourceSync, readRegularFileSync, readSourceText, MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 
+/**
+ * The version of the {@link FileSource} contract this engine reads through.
+ * Bumped when the contract changes incompatibly (a method added as required,
+ * a return or error shape changed), so a host can tell which contract it
+ * implements against without probing for functions.
+ */
+export const FILE_SOURCE_VERSION = 1;
+
+/**
+ * The default `maxBytes` of {@link FileSource.readBounded} and
+ * `readBoundedAsync` (4 MiB): the largest file the engine parses or reads
+ * during resolution. A source implements its default with this rather than
+ * its own number.
+ */
+export { MAX_SOURCE_FILE_SIZE_BYTES };
+
 /** What a path names. `symlink` only ever comes from {@link FileSource.lstat} and {@link FileSource.readDir}. */
 export type FileSourceEntryKind = 'file' | 'directory' | 'symlink' | 'other';
 
