@@ -33,9 +33,8 @@
  * VB.NET's keywords and names are matched without regard to case. Nothing
  * here runs for another language.
  */
-import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
+import { contextFileSource, readDirVia, readTextVia } from '../file-source';
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 
@@ -615,7 +614,7 @@ function projectOfDir(dir: string, context: ResolutionContext, memo: Map<string,
   if (hit !== undefined) return hit;
   let found: string | null = null;
   try {
-    if (fs.readdirSync(path.join(context.getProjectRoot(), dir)).some((e) => /\.vbproj$/i.test(e))) found = dir;
+    if (readDirVia(contextFileSource(context), path.join(context.getProjectRoot(), dir)).some((e) => /\.vbproj$/i.test(e.name))) found = dir;
   } catch {
     // Unreadable: no project file here.
   }
@@ -661,9 +660,9 @@ function projectInfo(file: string, context: ResolutionContext): VbProjectInfo {
   const info: VbProjectInfo = { root: [], imports: [] };
   try {
     const abs = path.join(context.getProjectRoot(), dir);
-    const project = fs.readdirSync(abs).find((e) => /\.vbproj$/i.test(e));
+    const project = readDirVia(contextFileSource(context), abs).map((e) => e.name).find((e) => /\.vbproj$/i.test(e));
     if (project) {
-      const text = readRegularFileSync(path.join(abs, project), 'utf8');
+      const text = readTextVia(contextFileSource(context), path.join(abs, project), 'utf8');
       const root = /<RootNamespace>\s*([\w.]*)\s*<\/RootNamespace>/i.exec(text)?.[1] ?? project.replace(/\.vbproj$/i, '');
       info.root = root.toLowerCase().split('.').filter((s) => s !== '');
       for (const m of text.matchAll(/<Import\s+Include\s*=\s*"([\w.]+)"/gi)) info.imports.push(m[1]!.toLowerCase());

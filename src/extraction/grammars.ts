@@ -11,6 +11,7 @@ import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import { Parser, Language as WasmLanguage } from 'web-tree-sitter';
 import { ExtractionError, Language } from '../types';
+import type { FileSource } from '../file-source';
 
 export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'astro' | 'liquid' | 'razor' | 'yaml' | 'twig' | 'xml' | 'properties' | 'unknown'>;
 
@@ -247,7 +248,7 @@ export function hasMpegTsExtension(filePath: string): boolean {
  * JSON templates count only when it is given, since telling a theme apart takes
  * a look at the files beside them (see `isShopifyLiquidJson`).
  */
-export function isSourceFile(filePath: string, overrides?: Record<string, Language>, rootDir?: string): boolean {
+export function isSourceFile(filePath: string, overrides?: Record<string, Language>, rootDir?: string | FileSource): boolean {
   if (isPlayRoutesFile(filePath)) return true; // Play `conf/routes` is extensionless
   if (isShopifyLiquidJson(filePath, rootDir)) return true; // Shopify OS 2.0 JSON templates / section groups
   if (isErlangAppFile(filePath)) return true; // OTP `.app`/`.app.src` resource files
@@ -300,11 +301,13 @@ export function shopifyThemeRoot(
  * and it is not Liquid. The theme is looked for under `rootDir`, the project
  * root `filePath` is relative to; without one there is no theme to find.
  */
-export function isShopifyLiquidJson(filePath: string, rootDir?: string): boolean {
+export function isShopifyLiquidJson(filePath: string, rootDir?: string | FileSource): boolean {
   // Allow nested template dirs (`templates/customers/login.json`), not just
   // top-level (`templates/product.json`).
   if (rootDir === undefined || !/(^|\/)(templates|sections)\/.+\.json$/i.test(filePath)) return false;
-  const exists = (relativePath: string): boolean => fs.existsSync(path.join(rootDir, relativePath));
+  const exists = typeof rootDir === 'string'
+    ? (relativePath: string): boolean => fs.existsSync(path.join(rootDir, relativePath))
+    : (relativePath: string): boolean => rootDir.exists(relativePath);
   return shopifyThemeRoot(filePath, exists, /^(templates|sections)$/i) !== undefined;
 }
 
@@ -603,7 +606,7 @@ export function getParser(language: Language): Parser | null {
  * `rootDir` is the project root `filePath` is relative to, as for
  * `isSourceFile`: a Shopify theme's JSON templates are Liquid only with it.
  */
-export function detectLanguage(filePath: string, source?: string, overrides?: Record<string, Language>, rootDir?: string): Language {
+export function detectLanguage(filePath: string, source?: string, overrides?: Record<string, Language>, rootDir?: string | FileSource): Language {
   // Play `conf/routes` has no grammar — route through the no-symbol path; the
   // Play framework resolver extracts route nodes from it.
   if (isPlayRoutesFile(filePath)) return 'yaml';

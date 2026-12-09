@@ -161,6 +161,12 @@ export interface ResolutionContext {
   getMethodMatches?(typeName: string, methodName: string, language: Language): Node[];
   /** Get project root */
   getProjectRoot(): string;
+  /**
+   * Where the project's files are read from (see src/file-source). A context
+   * without one reads the directory on disk at `getProjectRoot()`; use
+   * `contextFileSource(context)` rather than calling this directly.
+   */
+  getFileSource?(): import('../file-source').FileSource;
   /** Get all files */
   getAllFiles(): string[];
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */

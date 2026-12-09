@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- Library users can now index a project whose files are not a directory on disk, by passing a `fileSource` to `CodeGraph.init` or `CodeGraph.open`; the default reads the project folder exactly as before.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.

@@ -5,9 +5,8 @@
  */
 
 import { importsBoundTo } from './import-lookup';
-import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
+import { contextFileSource, readDirVia, readTextVia, statVia } from '../file-source';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
@@ -9085,7 +9084,7 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   }
   let entries: string[] = [];
   try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir));
+    entries = readDirVia(contextFileSource(context), path.join(context.getProjectRoot(), dir === '.' ? '' : dir)).map((e) => e.name);
   } catch {
     entries = [];
   }
@@ -9093,7 +9092,7 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
     if (!/\.(?:csproj|props)$/i.test(entry)) continue;
     let text = '';
     try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
+      text = readTextVia(contextFileSource(context), path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
     } catch {
       continue;
     }
@@ -9151,7 +9150,7 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   let project = parent?.project ?? false;
   let entries: string[] = [];
   try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), root ? '' : dir));
+    entries = readDirVia(contextFileSource(context), path.join(context.getProjectRoot(), root ? '' : dir)).map((e) => e.name);
   } catch {
     entries = [];
   }
@@ -9159,7 +9158,7 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
     if (!/\.(?:csproj|props)$/i.test(entry)) continue;
     let text = '';
     try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
+      text = readTextVia(contextFileSource(context), path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
     } catch {
       continue;
     }
@@ -32933,11 +32932,14 @@ function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<
   if (hit !== undefined) return hit;
   let methods: Set<string> | null = null;
   try {
+    const source = contextFileSource(context);
     const abs = path.join(context.getProjectRoot(), filePath);
-    if (fs.statSync(abs).size <= GO_UNREAD_SCAN_BYTES) {
+    const stat = statVia(source, abs);
+    if (!stat) throw new Error('missing');
+    if (stat.size <= GO_UNREAD_SCAN_BYTES) {
       methods = new Set();
       const decl = /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/gm;
-      for (const m of fs.readFileSync(abs, 'utf8').matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
+      for (const m of readTextVia(source, abs, 'utf8').matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
     }
   } catch {
     methods = null;

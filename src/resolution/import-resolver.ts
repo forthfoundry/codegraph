@@ -7,6 +7,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { type FileSource, contextFileSource, readDirVia, readTextVia, statVia } from '../file-source';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
@@ -2039,18 +2040,18 @@ export const CPP_COMPILE_DB_FILES = [
  * Returns null if no compilation database is found (so the heuristic
  * fallback can run). Returns an array (possibly empty) otherwise.
  */
-export function loadCppIncludeDirsFromCompileDB(projectRoot: string): string[] | null {
+export function loadCppIncludeDirsFromCompileDB(projectRoot: string, source?: FileSource): string[] | null {
   for (const file of CPP_COMPILE_DB_FILES) {
     const dbPath = path.join(projectRoot, file);
-    if (fs.statSync(dbPath, { throwIfNoEntry: false })?.isFile()) return readCompileDbIncludeDirs(dbPath, projectRoot);
+    if (statVia(source, dbPath)?.kind === 'file') return readCompileDbIncludeDirs(dbPath, projectRoot, source);
   }
   return null;
 }
 
 /** The include directories the compilation database at `dbPath` names; null when it can't be read. */
-export function readCompileDbIncludeDirs(dbPath: string, projectRoot: string): string[] | null {
+export function readCompileDbIncludeDirs(dbPath: string, projectRoot: string, source?: FileSource): string[] | null {
   try {
-    const content = fs.readFileSync(dbPath, 'utf-8');
+    const content = source ? readTextVia(source, dbPath) : fs.readFileSync(dbPath, 'utf-8');
     const entries = JSON.parse(content) as Array<{
       directory: string;
       command?: string;
@@ -2136,14 +2137,14 @@ function shlexSplit(cmd: string): string[] {
  * Heuristic include directory discovery when no compile_commands.json exists.
  * Checks common convention directories and scans top-level dirs for headers.
  */
-export function loadCppIncludeDirsHeuristic(projectRoot: string): string[] {
+export function loadCppIncludeDirsHeuristic(projectRoot: string, source?: FileSource): string[] {
   const dirs: string[] = [];
   const conventionDirs = ['include', 'src', 'lib', 'api', 'inc'];
 
   try {
-    const entries = fs.readdirSync(projectRoot, { withFileTypes: true });
+    const entries = readDirVia(source, projectRoot);
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (entry.kind !== 'directory') continue;
       const name = entry.name;
       // Convention directories
       if (conventionDirs.includes(name.toLowerCase())) {
@@ -2152,7 +2153,7 @@ export function loadCppIncludeDirsHeuristic(projectRoot: string): string[] {
       }
       // Any top-level directory containing .h or .hpp files
       try {
-        const subFiles = fs.readdirSync(path.join(projectRoot, name));
+        const subFiles = readDirVia(source, path.join(projectRoot, name)).map((e) => e.name);
         if (subFiles.some(f => /\.(h|hpp|hxx|hh)$/i.test(f))) {
           dirs.push(name);
         }
@@ -2280,7 +2281,7 @@ function resolvePhpIncludePath(
   // not the public/config.php PHP loads, so with neither it links nothing.
   // Loaded exactly as written, like `./x`, and never outside the project.
   if (includePath.startsWith(`${PHP_DOCUMENT_ROOT}/`)) {
-    const webRoot = context.getPhpWebRoot ? context.getPhpWebRoot(fromFile) : loadWebRoot(projectRoot);
+    const webRoot = context.getPhpWebRoot ? context.getPhpWebRoot(fromFile) : loadWebRoot(contextFileSource(context));
     if (webRoot === null) return null;
     const target = underWebRoot(webRoot, includePath.slice(PHP_DOCUMENT_ROOT.length + 1));
     return target !== null && context.fileExists(target) ? target : null;

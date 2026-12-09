@@ -22,12 +22,12 @@
  * individual entries are warned-and-skipped (never fatal): an unparseable
  * project file must not break indexing.
  */
-import * as fs from 'fs';
 import * as path from 'path';
 import { Language } from './types';
 import { isLanguageSupported } from './extraction/grammars';
 import { logWarn } from './errors';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
+import { type FileSource, sourcePath, toFileSource } from './file-source';
 
 /** Filename of the project-scoped config, resolved relative to the project root. */
 export const PROJECT_CONFIG_FILENAME = 'codegraph.json';
@@ -120,6 +120,22 @@ interface CacheEntry {
  * projects in the same process (the daemon / multi-project MCP server) isolated.
  */
 const cache = new Map<string, CacheEntry>();
+/** The same cache for sources that are not the directory on disk, held by the source object. */
+let sourceCache = new WeakMap<FileSource, CacheEntry>();
+
+function cacheGet(key: string | FileSource): CacheEntry | undefined {
+  return typeof key === 'string' ? cache.get(key) : sourceCache.get(key);
+}
+
+function cacheSet(key: string | FileSource, entry: CacheEntry): void {
+  if (typeof key === 'string') cache.set(key, entry);
+  else sourceCache.set(key, entry);
+}
+
+function cacheDelete(key: string | FileSource): void {
+  if (typeof key === 'string') cache.delete(key);
+  else sourceCache.delete(key);
+}
 
 /** Shared frozen empties so the no-config path allocates nothing. */
 const EMPTY_EXTENSIONS: Record<string, Language> = Object.freeze({});
@@ -157,10 +173,11 @@ function normalizeExtKey(raw: string): string | null {
  * Every failure mode degrades to the zero-config default — a missing file, bad
  * JSON, or a typo'd value never throws.
  */
-function parseConfig(file: string): ParsedConfig {
+function parseConfig(source: FileSource): ParsedConfig {
+  const file = sourcePath(source, PROJECT_CONFIG_FILENAME);
   let raw: string;
   try {
-    raw = readRegularFileSync(file, 'utf-8');
+    raw = source.readFile(PROJECT_CONFIG_FILENAME).toString('utf-8');
   } catch {
     return EMPTY_CONFIG;
   }
@@ -359,23 +376,28 @@ function extractInclude(parsed: object, file: string): string[] {
  * malformed file yields the zero-config default. One `stat` (and at most one
  * read/parse) while a single config file is in force, shared across every field.
  */
-function loadParsedConfig(rootDir: string): ParsedConfig {
-  const file = path.join(rootDir, PROJECT_CONFIG_FILENAME);
+function loadParsedConfig(root: string | FileSource): ParsedConfig {
+  const source = toFileSource(root);
+  // The directory on disk is cached by its path, as it always was; any other
+  // source by the source itself, so two trees served at one root never share.
+  const key: string | FileSource = source.worktree ? source.root : source;
 
   let mtimeMs: number;
   try {
-    mtimeMs = fs.statSync(file).mtimeMs;
+    const stat = source.stat(PROJECT_CONFIG_FILENAME);
+    if (!stat) throw new Error('missing');
+    mtimeMs = stat.mtimeMs;
   } catch {
     // No config file — drop any stale cache entry and return the default.
-    cache.delete(rootDir);
+    cacheDelete(key);
     return EMPTY_CONFIG;
   }
 
-  const entry = cache.get(rootDir);
+  const entry = cacheGet(key);
   if (entry && entry.mtimeMs === mtimeMs) return entry.config;
 
-  const config = parseConfig(file);
-  cache.set(rootDir, { mtimeMs, config });
+  const config = parseConfig(source);
+  cacheSet(key, { mtimeMs, config });
   return config;
 }
 
@@ -387,7 +409,7 @@ function loadParsedConfig(rootDir: string): ParsedConfig {
  * `isSourceFile`), with these user mappings taking precedence. Returns an empty
  * map when there is no `codegraph.json` (the zero-config default).
  */
-export function loadExtensionOverrides(rootDir: string): Record<string, Language> {
+export function loadExtensionOverrides(rootDir: string | FileSource): Record<string, Language> {
   return loadParsedConfig(rootDir).extensions;
 }
 
@@ -399,7 +421,7 @@ export function loadExtensionOverrides(rootDir: string): Record<string, Language
  * default — means `.gitignore` is fully respected: gitignored embedded repos
  * are never discovered or indexed (#970, #976).
  */
-export function loadIncludeIgnoredPatterns(rootDir: string): string[] {
+export function loadIncludeIgnoredPatterns(rootDir: string | FileSource): string[] {
   return loadParsedConfig(rootDir).includeIgnored;
 }
 
@@ -411,7 +433,7 @@ export function loadIncludeIgnoredPatterns(rootDir: string): string[] {
  * (#999). An empty result — the zero-config default — excludes nothing beyond
  * the built-in defaults and the project's `.gitignore`.
  */
-export function loadExcludePatterns(rootDir: string): string[] {
+export function loadExcludePatterns(rootDir: string | FileSource): string[] {
   return loadParsedConfig(rootDir).exclude;
 }
 
@@ -422,7 +444,7 @@ export function loadExcludePatterns(rootDir: string): string[] {
  * ranking counterpart to `exclude`. An empty result — the zero-config default —
  * de-prioritizes nothing beyond the built-in example/fixture/benchmark dirs.
  */
-export function loadDeprioritizePatterns(rootDir: string): string[] {
+export function loadDeprioritizePatterns(rootDir: string | FileSource): string[] {
   return loadParsedConfig(rootDir).deprioritize;
 }
 
@@ -435,7 +457,7 @@ export function loadDeprioritizePatterns(rootDir: string): string[] {
  * nothing in. Built-in default-ignored dirs, `.git`, and CodeGraph's data dir
  * are never resurfaced, and an explicit `exclude` still wins.
  */
-export function loadIncludePatterns(rootDir: string): string[] {
+export function loadIncludePatterns(rootDir: string | FileSource): string[] {
   return loadParsedConfig(rootDir).include;
 }
 
@@ -446,13 +468,14 @@ export function loadIncludePatterns(rootDir: string): string[] {
  * (the zero-config default, under which the folder is inferred from the
  * project's includes where they settle it; see resolution/php-web-root.ts).
  */
-export function loadWebRoot(rootDir: string): string | null {
+export function loadWebRoot(rootDir: string | FileSource): string | null {
   return loadParsedConfig(rootDir).webRoot;
 }
 
 /** Test/maintenance hook: forget cached config (e.g. after rewriting it in a test). */
 export function clearProjectConfigCache(): void {
   cache.clear();
+  sourceCache = new WeakMap();
 }
 
 /**

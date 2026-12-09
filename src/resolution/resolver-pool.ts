@@ -9,6 +9,7 @@
  * back to the sequential path. Kill switch: CODEGRAPH_NO_PARALLEL_RESOLVE=1.
  */
 
+import { DiskFileSource, type FileSourceDescriptor } from '../file-source';
 import { Worker } from 'worker_threads';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -227,7 +228,8 @@ export class ResolverPool {
    */
   static tryCreate(
     dbPath: string,
-    projectRoot: string,
+    /** The project's root on disk, or the descriptor of the source the main thread resolves through; each worker rebuilds it. */
+    projectRoot: string | FileSourceDescriptor,
     frameworks?: readonly string[],
     worth?: number,
     beforeStart?: () => void
@@ -264,7 +266,8 @@ export class ResolverPool {
     }
   }
 
-  private constructor(workerScript: string, dbPath: string, projectRoot: string, size: number, frameworks?: readonly string[]) {
+  private constructor(workerScript: string, dbPath: string, projectRoot: string | FileSourceDescriptor, size: number, frameworks?: readonly string[]) {
+    const fileSource: FileSourceDescriptor = typeof projectRoot === 'string' ? new DiskFileSource(projectRoot).describe() : projectRoot;
     for (let i = 0; i < size; i++) {
       const worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
       const started = workerStarted(worker);
@@ -327,7 +330,7 @@ export class ResolverPool {
         // (Gone before it said ready, it never will. Once it has, this does nothing.)
         readyReject(this.failed ?? new Error('resolver worker exited before it was ready'));
       });
-      worker.postMessage({ type: 'open', dbPath, projectRoot, frameworks });
+      worker.postMessage({ type: 'open', dbPath, fileSource, frameworks });
       this.workers.push(pw);
     }
   }
