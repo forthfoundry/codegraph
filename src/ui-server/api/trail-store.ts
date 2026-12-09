@@ -29,7 +29,8 @@
 
 import * as fs from 'fs';
 import { randomUUID } from 'crypto';
-import { CODEGRAPH_DIR } from '../../directory';
+import * as path from 'path';
+import { CODEGRAPH_DIR, getCodeGraphDir, isDataDirExternal } from '../../directory';
 import { resolveProjectFile } from '../security';
 import { ApiError, badRequest } from './respond';
 
@@ -124,7 +125,22 @@ export function slugify(name: string): string {
 
 /** The absolute trails directory, having been through the read chokepoint. */
 export function trailsDirectory(projectRoot: string): string {
-  return resolveProjectFile(projectRoot, TRAILS_RELATIVE_DIR);
+  return trailsFile(projectRoot, '');
+}
+
+/**
+ * `<data dir>/ui/trails/<name>`, through the read chokepoint. The data
+ * directory is wherever `CODEGRAPH_DIR` puts it: relative to the root when it
+ * is inside the project, and used as is (it is the user's own setting, not a
+ * request) when it is not.
+ */
+function trailsFile(projectRoot: string, name: string): string {
+  const sub = name === '' ? 'ui/trails' : `ui/trails/${name}`;
+  if (isDataDirExternal(projectRoot)) {
+    return path.join(getCodeGraphDir(projectRoot), ...sub.split('/'));
+  }
+  const rel = path.relative(projectRoot, getCodeGraphDir(projectRoot)).split(path.sep).join('/');
+  return resolveProjectFile(projectRoot, `${rel}/${sub}`);
 }
 
 /**
@@ -140,7 +156,7 @@ export function trailPath(projectRoot: string, id: string): string {
       'Trail ids are the lowercase slug in the file name, e.g. "how-a-request-is-served".'
     );
   }
-  return resolveProjectFile(projectRoot, `${TRAILS_RELATIVE_DIR}/${id}.json`);
+  return trailsFile(projectRoot, `${id}.json`);
 }
 
 /* ------------------------------------------------------------------- read -- */

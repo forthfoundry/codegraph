@@ -26,7 +26,7 @@ import { materializeKernelResult } from './kernel';
 import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
-import { isCodeGraphDataDir } from '../directory';
+import { isCodeGraphDataDir, inRootDataDirRelative } from '../directory';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot } from '../utils';
 import ignore, { Ignore } from 'ignore';
@@ -835,7 +835,7 @@ function collectIncludedFiles(
       return;
     }
     for (const entry of entries) {
-      if (entry.name === '.git' || isCodeGraphDataDir(entry.name)) continue;
+      if (entry.name === '.git' || isCodeGraphDataDir(entry.name, path.join(absDir, entry.name), rootDir)) continue;
       const abs = path.join(absDir, entry.name);
       const rel = normalizePath(path.relative(rootDir, abs));
       if (!rel || escapesRoot(rel)) continue;
@@ -1247,8 +1247,11 @@ export function buildScopeIgnore(rootDir: string, embeddedRoots?: Iterable<strin
   // core.excludesFile. The ignored-untracked directories git reports join
   // them, so nested `.gitignore` effects prune the watcher identically to the
   // indexer (#1728) — as literal paths, not patterns (#2849).
+  const rootMatcher = buildDefaultIgnore(rootDir);
+  const dataDir = inRootDataDirRelative(rootDir); // a `CODEGRAPH_DIR` path inside the root
+  if (dataDir) rootMatcher.add(`/${dataDir}/`);
   return new ScopeIgnore(
-    buildDefaultIgnore(rootDir),
+    rootMatcher,
     roots.map((root) => ({ root, matcher: buildDefaultIgnore(path.join(rootDir, root)) })),
     loadExcludeMatcher(rootDir),
     include,
@@ -2180,7 +2183,7 @@ function scanDirectoryWalk(
     for (const entry of entries) {
       // Never descend into git internals or any CodeGraph data directory
       // (the active one or a sibling another environment created — #636).
-      if (entry.name === '.git' || isCodeGraphDataDir(entry.name)) continue;
+      if (entry.name === '.git' || isCodeGraphDataDir(entry.name, path.join(dir, entry.name), rootDir)) continue;
 
       const fullPath = path.join(dir, entry.name);
       const relativePath = normalizePath(path.relative(rootDir, fullPath));

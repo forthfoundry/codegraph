@@ -590,10 +590,11 @@ describe('CODEGRAPH_DIR override (#636)', () => {
       expect(codeGraphDirName()).toBe('.codegraph-win');
     });
 
-    // Anything that isn't a plain segment could escape the project root or
-    // clobber it, so it's ignored in favor of the default.
+    // The NAME is the plain-segment form only. A path (`foo/bar`, `../x`,
+    // `/abs/path`) is resolved per project by getCodeGraphDir and has no name,
+    // and anything else that isn't a plain segment is ignored for the default.
     it.each(['foo/bar', 'a\\b', '..', '../x', '.', '/abs/path', '   ', ''])(
-      'falls back to .codegraph for invalid value %j',
+      'has no name but .codegraph for value %j',
       (bad) => {
         process.env.CODEGRAPH_DIR = bad;
         expect(codeGraphDirName()).toBe('.codegraph');

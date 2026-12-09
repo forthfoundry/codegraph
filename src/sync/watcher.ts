@@ -39,7 +39,7 @@ import { isSourceFile, buildScopeIgnore, type ScopeIgnore } from '../extraction'
 import { loadExtensionOverrides, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { LockUnavailableError, logDebug, logWarn } from '../errors';
 import { escapesRoot, normalizePath } from '../utils';
-import { isCodeGraphDataDir } from '../directory';
+import { isCodeGraphDataDir, isInsideInRootDataDir } from '../directory';
 import { watchDisabledReason } from './watch-policy';
 
 /**
@@ -825,7 +825,7 @@ export class FileWatcher {
     // Ignore any CodeGraph data dir — the active one AND a
     // sibling like `.codegraph-win` a second environment (Windows/WSL) created
     // in the same tree, so neither side watches the other's index (#636).
-    return rel.split('/').some(part => isCodeGraphDataDir(part) || part === '.git');
+    return rel.split('/').some(part => isCodeGraphDataDir(part) || part === '.git') || isInsideInRootDataDir(this.projectRoot, rel);
   }
 
   /**
