@@ -25,56 +25,187 @@ export const WSL_CODEGRAPH_DIR = '.codegraph-wsl';
 
 let warnedBadDirName = false;
 
+/** Warn once per process, on stderr only (stdout is the MCP protocol channel). */
+function warnBadDirSetting(raw: string, why: string): void {
+  if (warnedBadDirName) return;
+  warnedBadDirName = true;
+  console.warn(`[codegraph] Ignoring invalid CODEGRAPH_DIR="${raw}" — ${why}. Using "${DEFAULT_CODEGRAPH_DIR}".`);
+}
+
+/** The trimmed `CODEGRAPH_DIR`, or null when it is unset or blank. Read live. */
+function rawDirSetting(): string | null {
+  const raw = process.env.CODEGRAPH_DIR?.trim();
+  return raw ? raw : null;
+}
+
 /**
- * Resolve the per-project data directory name, honoring the `CODEGRAPH_DIR`
- * environment override (default `.codegraph`). The override is a single path
- * segment that lives in the project root.
+ * Is the `CODEGRAPH_DIR` value a path (it has a separator, or is absolute)
+ * rather than a plain directory name? Backslashes only count on Windows: on
+ * POSIX they were never accepted, and a name holding one is still refused.
+ */
+function isPathSetting(raw: string): boolean {
+  return raw.includes('/') || (process.platform === 'win32' && raw.includes('\\')) || path.isAbsolute(raw);
+}
+
+/** A plain-name setting that cannot name a directory in the project root. */
+function badPlainName(raw: string): boolean {
+  return raw === '.' || raw.includes('..') || raw.includes('/') || raw.includes('\\');
+}
+
+/**
+ * Resolve the per-project data directory NAME, honoring the `CODEGRAPH_DIR`
+ * environment override (default `.codegraph`).
  *
- * Why this exists: two environments that share one working tree must NOT share
- * one `.codegraph/` — most concretely Windows-native and WSL (issue #636). The
- * daemon lockfile (`.codegraph/daemon.pid`) records a platform-specific pid and
- * socket path (a Windows named pipe vs a WSL Unix socket), and SQLite file
- * locking across the WSL2 ↔ Windows filesystem boundary is unreliable, so two
- * daemons sharing one index risks corruption. Setting `CODEGRAPH_DIR=.codegraph-win`
- * on one side gives each environment its own index in the same tree.
+ * `CODEGRAPH_DIR` takes one of three forms (the resolved directory itself is
+ * {@link getCodeGraphDir}, which this name feeds only in the first form):
  *
- * Read live (not captured at load) so it is both process-accurate and testable.
- * An override that isn't a plain directory name — empty, containing a path
- * separator, `.`, `..`/traversal, or absolute — is ignored (we keep the
- * default) rather than risk writing the index outside the project or into the
- * project root itself; we warn once to stderr so the misconfiguration is seen.
+ *   1. A **plain name** (`.codegraph-win`): one path segment in the project
+ *      root. No separators, no `..`, not `.`.
+ *   2. A **relative path with separators** (`build/cg`, `../cg-data`):
+ *      resolved against the project root. A value with `..` can leave the
+ *      root, and is then one directory for every project that shares that
+ *      parent, so it suits a project per parent.
+ *   3. An **absolute path**: used as is, for whatever project root the process
+ *      works on. It is ONE directory, so it is meant for single-project
+ *      invocations (a service that runs `codegraph init` per checkout, a
+ *      checkout that is not on disk at all). Root discovery does not walk up
+ *      with it: the path you start from is the root.
+ *
+ * Why a name exists at all: two environments that share one working tree must
+ * NOT share one `.codegraph/` — most concretely Windows-native and WSL (issue
+ * #636). The daemon lockfile (`.codegraph/daemon.pid`) records a
+ * platform-specific pid and socket path, and SQLite file locking across the
+ * WSL2 ↔ Windows filesystem boundary is unreliable. Setting
+ * `CODEGRAPH_DIR=.codegraph-win` on one side gives each environment its own
+ * index in the same tree.
+ *
+ * Read live (not captured at load) so it is both process-accurate and
+ * testable. This returns the plain name, or the default when the override is
+ * unset, is a path, or is refused; a path is resolved per project by
+ * {@link getCodeGraphDir}, which is also where a path that names the project
+ * root, a parent of it, the filesystem root or the home directory is refused.
+ * A refused value keeps the default and warns once on stderr.
  */
 export function codeGraphDirName(): string {
-  const raw = process.env.CODEGRAPH_DIR?.trim();
+  const raw = rawDirSetting();
   if (!raw) return DEFAULT_CODEGRAPH_DIR;
-  const invalid =
-    raw === '.' ||
-    raw.includes('..') ||
-    raw.includes('/') ||
-    raw.includes('\\') ||
-    path.isAbsolute(raw);
-  if (invalid) {
-    if (!warnedBadDirName) {
-      warnedBadDirName = true;
-      // stderr only — stdout is the MCP protocol channel.
-      console.warn(
-        `[codegraph] Ignoring invalid CODEGRAPH_DIR="${raw}" — it must be a plain ` +
-          `directory name (no path separators, no "..", not absolute). Using "${DEFAULT_CODEGRAPH_DIR}".`
-      );
-    }
+  if (isPathSetting(raw)) return DEFAULT_CODEGRAPH_DIR;
+  if (badPlainName(raw)) {
+    warnBadDirName(raw);
     return DEFAULT_CODEGRAPH_DIR;
   }
   return raw;
+}
+
+function warnBadDirName(raw: string): void {
+  warnBadDirSetting(raw, 'it must be a plain directory name, or a path (relative to the project, or absolute)');
 }
 
 /**
  * CodeGraph directory name — a load-time snapshot of {@link codeGraphDirName}.
  * A running process's environment is fixed, so this equals the live value;
  * it's kept as a stable string export for backward compatibility. Internal code
- * resolves the name through {@link codeGraphDirName} / {@link getCodeGraphDir}
- * so the `CODEGRAPH_DIR` override always applies.
+ * resolves the directory through {@link getCodeGraphDir} so the `CODEGRAPH_DIR`
+ * override always applies.
  */
 export const CODEGRAPH_DIR = codeGraphDirName();
+
+/** Where the data directory of one project is, and what kind of setting put it there. */
+interface DataDirResolution {
+  /** Absolute path of the data directory. */
+  dir: string;
+  /** `name`: a segment of the root; `relative`/`absolute`: a `CODEGRAPH_DIR` path. */
+  kind: 'name' | 'relative' | 'absolute';
+  /** True when `dir` is not inside the project root (so nothing of CodeGraph's is in the project). */
+  external: boolean;
+}
+
+/** `p` with symlinks resolved as far as it exists, so containment is judged on real locations. */
+function realish(p: string): string {
+  let head = path.resolve(p);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(head), ...tail.reverse());
+    } catch {
+      const parent = path.dirname(head);
+      if (parent === head) return path.resolve(p);
+      tail.push(path.basename(head));
+      head = parent;
+    }
+  }
+}
+
+/** Is `child` the same as, or inside, `parent`? Both absolute. Case-folded where the filesystem is. */
+function isSameOrInside(child: string, parent: string): boolean {
+  const fold = (x: string): string => (process.platform === 'win32' || process.platform === 'darwin' ? x.toLowerCase() : x);
+  const rel = path.relative(fold(parent), fold(child));
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+/** Why a `CODEGRAPH_DIR` path cannot be the data directory of `projectRoot`, or null. */
+function dataDirPathRefusal(candidate: string, projectRoot: string): string | null {
+  const real = realish(candidate);
+  const root = realish(projectRoot);
+  if (isSameOrInside(root, real)) {
+    return real === root
+      ? 'it is the project root itself'
+      : 'it is a parent of the project root, so removing the index would remove the project';
+  }
+  const unsafe = unsafeIndexRootReason(candidate);
+  if (unsafe) return `it is ${unsafe}`;
+  const sensitive = sensitiveDirectoryRefusal(candidate);
+  if (sensitive) return 'it is a sensitive system directory';
+  return null;
+}
+
+const dataDirCache = new Map<string, DataDirResolution>();
+
+function resolveDataDir(projectRoot: string): DataDirResolution {
+  const raw = rawDirSetting();
+  const root = path.resolve(projectRoot);
+  if (!raw || !isPathSetting(raw)) {
+    return { dir: path.join(projectRoot, codeGraphDirNameFor(projectRoot)), kind: 'name', external: false };
+  }
+  const key = `${raw}\0${root}`;
+  const hit = dataDirCache.get(key);
+  if (hit) return hit;
+  const candidate = path.resolve(root, raw);
+  const refusal = dataDirPathRefusal(candidate, root);
+  let out: DataDirResolution;
+  if (refusal) {
+    warnBadDirSetting(raw, refusal);
+    out = { dir: path.join(projectRoot, DEFAULT_CODEGRAPH_DIR), kind: 'name', external: false };
+  } else {
+    out = {
+      dir: candidate,
+      kind: path.isAbsolute(raw) ? 'absolute' : 'relative',
+      external: !isSameOrInside(realish(candidate), realish(root)),
+    };
+  }
+  if (dataDirCache.size > 512) dataDirCache.clear();
+  dataDirCache.set(key, out);
+  return out;
+}
+
+/**
+ * Does `CODEGRAPH_DIR` hold one absolute directory for every project root?
+ * Then there is no per-root data directory to look for while walking up, and
+ * the path you start from is the root ({@link findNearestCodeGraphRoot}).
+ */
+export function usesAbsoluteDataDir(): boolean {
+  const raw = rawDirSetting();
+  return !!raw && path.isAbsolute(raw);
+}
+
+/**
+ * Is the data directory of `projectRoot` outside it? Then nothing of
+ * CodeGraph's is in the project: no `.gitignore`, no git, and nothing to skip
+ * while scanning or watching.
+ */
+export function isDataDirExternal(projectRoot: string): boolean {
+  return resolveDataDir(projectRoot).external;
+}
 
 /**
  * Is `name` (a single path segment) a CodeGraph data directory? Matches the
@@ -82,13 +213,58 @@ export const CODEGRAPH_DIR = codeGraphDirName();
  * `.codegraph-*` sibling. File-watching and the indexer skip ALL of these, so
  * when two environments share one working tree (Windows + WSL, issue #636)
  * neither indexes or watches the other's index directory.
+ *
+ * Pass `absPath` and `projectRoot` (the entry being considered and the root
+ * being scanned) to also match a `CODEGRAPH_DIR` path inside the root
+ * (`build/cg`): a directory is that one by its resolved path, never by its
+ * name, so another `cg` elsewhere in the tree is still indexed.
  */
-export function isCodeGraphDataDir(name: string): boolean {
-  return (
+export function isCodeGraphDataDir(name: string, absPath?: string, projectRoot?: string): boolean {
+  if (
     name === DEFAULT_CODEGRAPH_DIR ||
     name === codeGraphDirName() ||
     name.startsWith(DEFAULT_CODEGRAPH_DIR + '-')
-  );
+  ) {
+    return true;
+  }
+  return absPath !== undefined && projectRoot !== undefined && isInRootDataDirPath(projectRoot, absPath);
+}
+
+/** Is `absPath` the data directory of `projectRoot`, when that is a path inside the root? */
+function isInRootDataDirPath(projectRoot: string, absPath: string): boolean {
+  const raw = rawDirSetting();
+  if (!raw || !isPathSetting(raw)) return false;
+  const r = resolveDataDir(projectRoot);
+  if (r.kind === 'name' || r.external) return false;
+  return path.resolve(absPath) === r.dir || realish(absPath) === realish(r.dir);
+}
+
+/**
+ * The data directory of `projectRoot` as a root-relative path with forward
+ * slashes (`tools/cg`), when `CODEGRAPH_DIR` is a path that lands inside the
+ * root; null for a plain name (the scanners skip those by name) and for a
+ * directory outside the root.
+ */
+export function inRootDataDirRelative(projectRoot: string): string | null {
+  const raw = rawDirSetting();
+  if (!raw || !isPathSetting(raw)) return null;
+  const r = resolveDataDir(projectRoot);
+  if (r.kind === 'name' || r.external) return null;
+  const rel = path.relative(path.resolve(projectRoot), r.dir).split(path.sep).join('/');
+  return rel && !rel.startsWith('..') ? rel : null;
+}
+
+/**
+ * Is `rel` (a path relative to `projectRoot`, forward slashes) the data
+ * directory of `projectRoot` or inside it, when that is a `CODEGRAPH_DIR` path
+ * in the root? The watcher asks this of each changed path.
+ */
+export function isInsideInRootDataDir(projectRoot: string, rel: string): boolean {
+  const raw = rawDirSetting();
+  if (!raw || !isPathSetting(raw)) return false;
+  const r = resolveDataDir(projectRoot);
+  if (r.kind === 'name' || r.external) return false;
+  return isSameOrInside(path.resolve(projectRoot, rel), r.dir);
 }
 
 /**
@@ -119,10 +295,11 @@ export function codeGraphDirNameFor(projectRoot: string): string {
 }
 
 /**
- * Get the .codegraph directory path for a project
+ * Get the CodeGraph data directory path for a project: `<root>/.codegraph` by
+ * default, or where `CODEGRAPH_DIR` puts it (see {@link codeGraphDirName}).
  */
 export function getCodeGraphDir(projectRoot: string): string {
-  return path.join(projectRoot, codeGraphDirNameFor(projectRoot));
+  return resolveDataDir(projectRoot).dir;
 }
 
 /**
@@ -364,6 +541,13 @@ export function isSameIndexRoot(a: string, b: string): boolean {
 }
 
 export function findNearestCodeGraphRoot(startPath: string): string | null {
+  // One absolute data directory answers "is it here?" the same for every
+  // directory, so there is nothing to walk up to: the path you start from is
+  // the root, and it is initialized when that directory holds a database.
+  if (usesAbsoluteDataDir()) {
+    const start = path.resolve(startPath);
+    return isInitialized(start) ? start : null;
+  }
   let current = path.resolve(startPath);
   const root = path.parse(current).root;
 
@@ -423,6 +607,8 @@ export function findIndexedSubprojectRoots(
 ): string[] {
   // A stray workspace manifest must not enable scanning home or broader roots (#1454).
   if (unsafeIndexRootReason(root) !== null) return [];
+  // One absolute data directory serves one project: no sub-project has its own.
+  if (usesAbsoluteDataDir()) return [];
   const maxDepth = opts.maxDepth ?? 4;
   const max = opts.max ?? 64;
   const out: string[] = [];
@@ -866,7 +1052,7 @@ export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
   // 1. up-walk — nearest indexed ancestor (incl. cwd). Cheap; covers the common
   //    single-project case without a down-scan.
   let dir = path.resolve(cwd);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < (usesAbsoluteDataDir() ? 1 : 6); i++) {
     if (isInitialized(dir)) return { exploreRoot: dir, nudgeProjects: [], viaSubScan: false };
     const parent = path.dirname(dir);
     if (parent === dir) break;
@@ -997,6 +1183,9 @@ function isTrackedByGit(file: string): boolean {
  * has committed to share the rule, stays as it is and the caller says why.
  */
 export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreResult {
+  // A data directory outside the project is in no repository's way: it has
+  // no `.gitignore` of CodeGraph's to make local-only, and no git to ask.
+  if (isDataDirExternal(projectRoot)) return 'unchanged';
   const gitignorePath = path.join(getCodeGraphDir(projectRoot), '.gitignore');
   let existing: string | null;
   try {
@@ -1027,8 +1216,11 @@ export function createDirectory(projectRoot: string): void {
     throw new Error(`CodeGraph already initialized in ${projectRoot}`);
   }
 
-  // Create main directory (if it doesn't exist)
+  // Create main directory (if it doesn't exist), and any missing parents
   fs.mkdirSync(codegraphDir, { recursive: true });
+
+  // Outside the project there is no repository to keep it out of.
+  if (isDataDirExternal(projectRoot)) return;
 
   // Write .gitignore inside .codegraph (create if absent, upgrade a stale
   // pre-wildcard default left by an older version — issue #788).
@@ -1042,6 +1234,13 @@ export function removeDirectory(projectRoot: string): void {
   const codegraphDir = getCodeGraphDir(projectRoot);
 
   if (!fs.existsSync(codegraphDir)) {
+    return;
+  }
+
+  // A `CODEGRAPH_DIR` path is a place the user chose, not a directory named
+  // for CodeGraph, so it can hold anything: remove what CodeGraph made there.
+  if (resolveDataDir(projectRoot).kind !== 'name') {
+    removeKnownDataDirContents(codegraphDir);
     return;
   }
 
@@ -1061,6 +1260,53 @@ export function removeDirectory(projectRoot: string): void {
 
   // Recursively remove directory
   fs.rmSync(codegraphDir, { recursive: true, force: true });
+}
+
+/** Files CodeGraph writes into its data directory (and what SQLite and the lock writers add to them). */
+const KNOWN_DATA_FILE =
+  /^(?:codegraph\.db(?:-wal|-shm|-journal)?|codegraph\.lock|(?:writer|rebuild|daemon)\.pid(?:\.[\w.-]+\.tmp)?|daemon\.(?:sock|log)|errors\.log)$/;
+
+/**
+ * Remove what CodeGraph put in a data directory that a `CODEGRAPH_DIR` path
+ * named, and the directory itself only when that leaves it empty. Anything
+ * else in it is not CodeGraph's and stays: the user may have pointed the
+ * variable at a directory that holds other things. Nothing is followed
+ * through a symlink, and parents `createDirectory` made are left in place.
+ */
+function removeKnownDataDirContents(dir: string): void {
+  const lstat = fs.lstatSync(dir);
+  if (lstat.isSymbolicLink()) {
+    fs.unlinkSync(dir);
+    return;
+  }
+  if (!lstat.isDirectory()) return;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, e.name);
+    if (e.isFile() && KNOWN_DATA_FILE.test(e.name)) {
+      fs.rmSync(abs, { force: true });
+    } else if (e.isFile() && e.name === '.gitignore') {
+      let body: string | null = null;
+      try { body = readRegularFileSync(abs, 'utf-8').replace(/\r\n/g, '\n'); } catch { /* leave it */ }
+      if (body !== null && (body === GITIGNORE_CONTENT || body === LOCAL_ONLY_GITIGNORE_CONTENT || isStaleDefaultGitignore(body))) {
+        fs.rmSync(abs, { force: true });
+      }
+    } else if (e.isDirectory() && !e.isSymbolicLink() && e.name === 'ui') {
+      removeViewerTrails(abs);
+    }
+  }
+  try { fs.rmdirSync(dir); } catch { /* something else is in it: leave the directory */ }
+}
+
+/** The viewer's saved trails (`ui/trails/*.json`) and the folders that held them, if now empty. */
+function removeViewerTrails(uiDir: string): void {
+  const trails = path.join(uiDir, 'trails');
+  try {
+    for (const e of fs.readdirSync(trails, { withFileTypes: true })) {
+      if (e.isFile() && /\.json$/.test(e.name)) fs.rmSync(path.join(trails, e.name), { force: true });
+    }
+    fs.rmdirSync(trails);
+  } catch { /* absent, or holds other files */ }
+  try { fs.rmdirSync(uiDir); } catch { /* not empty */ }
 }
 
 /**
@@ -1174,6 +1420,7 @@ export function validateDirectory(projectRoot: string): {
   // Auto-repair / upgrade .gitignore (non-critical file). A missing one is
   // recreated; a stale pre-wildcard default that never ignored daemon.pid is
   // regenerated in place (issue #788); a user-authored file is left alone.
+  if (isDataDirExternal(projectRoot)) return { valid: true, errors };
   const gitignorePath = path.join(codegraphDir, '.gitignore');
   const existedBefore = fs.existsSync(gitignorePath);
   if (!ensureGitignore(gitignorePath) && !existedBefore) {

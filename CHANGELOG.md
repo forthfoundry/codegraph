@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- `CODEGRAPH_DIR` can now point anywhere: a relative path such as `build/cg` or `../cg-data` is resolved against the project, and an absolute path puts the index outside the project entirely, for a process that indexes one project at a time. A plain name works as before.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.
