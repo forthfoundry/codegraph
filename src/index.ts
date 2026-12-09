@@ -50,7 +50,7 @@ import type { CallSiteRow } from './graph';
 import { findNamedCopybooks, type NamedCopybook } from './graph/cobol-copybooks';
 import { ContextBuilder, createContextBuilder } from './context';
 import { Mutex, FileLock, escapesRoot } from './utils';
-import { type FileSource, isDiskSource } from './file-source';
+import type { FileSource } from './file-source';
 import type { FileWatcher, WatchOptions, PendingFile } from './sync';
 import { LockUnavailableError } from './errors';
 import { EXTRACTION_VERSION } from './extraction/extraction-version';
@@ -96,8 +96,8 @@ export {
   LockUnavailableError,
 } from './errors';
 export { Mutex, FileLock, processInBatches, debounce, throttle, MemoryMonitor } from './utils';
-export { DiskFileSource, createFileSource, toFileSource, isDiskSource } from './file-source';
-export type { FileSource, FileSourceStat, FileSourceDirent, FileSourceDescriptor, FileSourceEntryKind, FileSourceBoundedRead, FileSourceWorktree } from './file-source';
+export { DiskFileSource, createFileSource, createDiskFileSource, toFileSource } from './file-source';
+export type { FileSource, FileSourceStat, FileSourceDirent, FileSourceDescriptor, FileSourceEntryKind, FileSourceBoundedRead, FileSourceWorktree, FileSourceListing } from './file-source';
 export type { WatchOptions, PendingFile } from './sync';
 export { FileWatcher, MCPServer } from './lazy-engine';
 
@@ -1032,8 +1032,8 @@ export class CodeGraph {
    * the index was built from.
    */
   private assertDiskSource(operation: string): void {
-    if (this.fileSource && !isDiskSource(this.fileSource)) {
-      throw new Error(`CodeGraph.${operation}() reads the project directory on disk; this instance indexes through a '${this.fileSource.describe().kind}' file source, which only indexAll() supports`);
+    if (this.fileSource && !this.fileSource.worktree) {
+      throw new Error(`CodeGraph.${operation}() reads the project directory on disk; this instance indexes through a file source that is no working tree on disk, which only indexAll() supports`);
     }
   }
 

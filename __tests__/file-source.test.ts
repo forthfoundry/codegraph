@@ -18,7 +18,11 @@ import { DiskFileSource, createFileSource, type FileSource } from '../src/file-s
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { MemoryFileSource } = require('./fixtures/memory-file-source.cjs') as {
   MemoryFileSource: {
-    fromFiles(root: string, files: Record<string, { content: string; size?: number; mtimeMs?: number }>): FileSource & { reads: number };
+    fromFiles(
+      root: string,
+      files: Record<string, { content: string; size?: number; mtimeMs?: number }>,
+      options?: { noDescriptor?: boolean; listing?: string[] },
+    ): FileSource & { reads: number };
   };
 };
 
@@ -228,13 +232,19 @@ describe('FileSource', () => {
     expect(source.readBounded('a/b.ts', 5)).toMatchObject({ bytes: null, stat: { size: 20 } });
     expect(() => source.readFile('a')).toThrow();
     expect(source.realpath('a')).toBe(fs.realpathSync(path.join(dir, 'a')));
-    expect(createFileSource(source.describe())).toBeInstanceOf(DiskFileSource);
+    // Rebuilt through its descriptor as any source is, from the module that defines it.
+    const descriptor = source.describe();
+    expect(descriptor.export).toBe('createDiskFileSource');
+    const rebuilt = createFileSource(structuredClone(descriptor));
+    expect(rebuilt.root).toBe(dir);
+    expect(rebuilt.worktree?.dir).toBe(dir);
     expect(source.worktree?.dir).toBe(dir);
   });
 
   it('a memory source rebuilds from its descriptor, sharing its bytes', () => {
     const source = MemoryFileSource.fromFiles(nowhere(), { 'x/y.py': { content: 'print(1)\n' } });
-    const descriptor = structuredClone(source.describe());
+    const descriptor = structuredClone(source.describe!()!);
+    expect(descriptor.module).toBe(memorySourceModule);
     const rebuilt = createFileSource(descriptor);
     expect(rebuilt.readFile('x/y.py').toString()).toBe('print(1)\n');
     expect(rebuilt.readDir('x')).toEqual([{ name: 'y.py', kind: 'file' }]);
@@ -275,6 +285,39 @@ describe('FileSource', () => {
       .toEqual(fromDisk.metadata.filter((r) => !/"key":"index_/.test(r)));
   });
 
+  it('indexes from a list the source gives exactly as a git checkout of the same files', async () => {
+    // On disk, a committed git repository: the scan takes `git ls-files`. The
+    // memory source lists the same tracked files itself, and everything after
+    // the listing (default ignores, .gitignore, exclude, include) is shared.
+    const diskRoot = tempDir('codegraph-file-source-git-');
+    writeProject(diskRoot, PROJECT);
+    const git = (...args: string[]) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: diskRoot, encoding: 'utf8' });
+    expect(git('init', '-q').status).toBe(0);
+    expect(git('add', '-A').status).toBe(0);
+    expect(git('commit', '-q', '-m', 'fixture').status).toBe(0);
+    const tracked = git('ls-files', '-z').stdout.split('\0').filter(Boolean);
+    // A tracked file under an ignored folder (committed before the rule): git lists it, the scope drops it.
+    expect(tracked).toContain('vendor/lib.ts');
+    for (const f of tracked) fs.utimesSync(path.join(diskRoot, f), new Date('2024-01-02T03:04:05.000Z'), new Date('2024-01-02T03:04:05.000Z'));
+    const fromDisk = await indexWith(diskRoot);
+
+    const trackedFiles = Object.fromEntries(Object.entries(PROJECT).filter(([rel]) => tracked.includes(rel)));
+    const entries: Record<string, { content: string; size: number; mtimeMs: number }> = {};
+    for (const [rel, content] of Object.entries(trackedFiles)) {
+      const stat = fs.statSync(path.join(diskRoot, rel));
+      entries[rel] = { content, size: stat.size, mtimeMs: stat.mtimeMs };
+    }
+    const source = MemoryFileSource.fromFiles(nowhere(), entries, { listing: tracked });
+    const fromMemory = await indexWith(tempDir('codegraph-file-source-listed-'), source);
+
+    expect(fromDisk.files.some((r) => r.includes('"path":"src/main.ts"'))).toBe(true);
+    expect(fromDisk.files.some((r) => r.includes('vendor/lib.ts'))).toBe(false);
+    expect(fromMemory.files).toEqual(fromDisk.files);
+    expect(fromMemory.nodes).toEqual(fromDisk.nodes);
+    expect(fromMemory.edges).toEqual(fromDisk.edges);
+    expect(fromMemory.refs).toEqual(fromDisk.refs);
+  });
+
   it('refuses the operations that read the directory on disk', async () => {
     const source = MemoryFileSource.fromFiles(nowhere(), { 'a.ts': { content: 'export const a = 1;\n' } });
     const cg = await CodeGraph.init(tempDir('codegraph-file-source-refuse-'), { index: true, fileSource: source });
@@ -306,7 +349,7 @@ describe.runIf(fs.existsSync(path.join(dist, 'resolution', 'resolver-worker.js')
         let fileSource;
         if (specPath) {
           const spec = JSON.parse(require('fs').readFileSync(specPath, 'utf8'));
-          fileSource = MemoryFileSource.fromFiles(spec.root, spec.files);
+          fileSource = MemoryFileSource.fromFiles(spec.root, spec.files, { noDescriptor: spec.noDescriptor });
         }
         const cg = await CodeGraph.init(projectRoot, { index: true, fileSource });
         cg.close();
@@ -368,5 +411,18 @@ describe.runIf(fs.existsSync(path.join(dist, 'resolution', 'resolver-worker.js')
     expect(fromMemory.nodes).toEqual(fromDisk.nodes);
     expect(fromMemory.edges).toEqual(fromDisk.edges);
     expect(fromMemory.refs).toEqual(fromDisk.refs);
-  }, 120_000);
+
+    // A source with no descriptor can't be rebuilt in a worker: it resolves on
+    // the main thread alone, to the same graph.
+    const plainSpec = path.join(specDir, 'plain.json');
+    fs.writeFileSync(plainSpec, JSON.stringify({ root: sourceRoot, files: entries, noDescriptor: true }));
+    const plainRoot = tempDir('codegraph-file-source-pool-plain-');
+    const plainLog = indexInChild(plainRoot, plainSpec);
+    expect(plainLog).not.toMatch(/\[pool-timing\] worker open/);
+    const fromPlain = dumpIndex(plainRoot);
+    expect(fromPlain.files).toEqual(fromDisk.files);
+    expect(fromPlain.nodes).toEqual(fromDisk.nodes);
+    expect(fromPlain.edges).toEqual(fromDisk.edges);
+    expect(fromPlain.refs).toEqual(fromDisk.refs);
+  }, 180_000);
 });

@@ -25,8 +25,13 @@ class MemoryFileSource {
    * @param {SharedArrayBuffer} buffer every file's bytes, back to back
    * @param {Record<string, { offset: number, length: number, size: number, mtimeMs: number }>} index
    */
-  constructor(root, buffer, index) {
+  constructor(root, buffer, index, options = {}) {
     this.root = root;
+    this.options = options;
+    // Without a descriptor the engine cannot rebuild the source in a worker.
+    if (options.noDescriptor) this.describe = undefined;
+    // A source that lists its own files, as a tree read from git objects would.
+    if (options.listing) this.listFiles = () => ({ files: options.listing });
     this.buffer = buffer;
     this.index = index;
     this.bytes = new Uint8Array(buffer);
@@ -48,7 +53,7 @@ class MemoryFileSource {
   }
 
   /** @param {Record<string, string | { content: string | Buffer, size?: number, mtimeMs?: number }>} files */
-  static fromFiles(root, files) {
+  static fromFiles(root, files, options = {}) {
     const entries = Object.entries(files).map(([rel, spec]) => {
       const content = typeof spec === 'string' || Buffer.isBuffer(spec) ? spec : spec.content;
       const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
@@ -65,7 +70,7 @@ class MemoryFileSource {
       index[e.rel] = { offset, length: e.bytes.length, size: e.size, mtimeMs: e.mtimeMs };
       offset += e.bytes.length;
     }
-    return new MemoryFileSource(root, buffer, index);
+    return new MemoryFileSource(root, buffer, index, options);
   }
 
   /** The project-relative key of `rel`, or null for a path outside the tree. */
@@ -119,6 +124,10 @@ class MemoryFileSource {
     return { stat, bytes: this.readFile(rel) };
   }
 
+  async readBoundedAsync(rel, maxBytes) {
+    return this.readBounded(rel, maxBytes);
+  }
+
   readDir(rel) {
     const key = this.key(rel);
     const kind = this.kindOf(key);
@@ -134,14 +143,13 @@ class MemoryFileSource {
   }
 
   describe() {
-    return { kind: 'memory', root: this.root, module: __filename, data: { buffer: this.buffer, index: this.index } };
+    return { module: __filename, export: 'createFileSource', options: { root: this.root, buffer: this.buffer, index: this.index } };
   }
 }
 
 /** What a resolver worker calls to rebuild the source from `describe()`. */
-function createFileSource(descriptor) {
-  const { buffer, index } = descriptor.data;
-  return new MemoryFileSource(descriptor.root, buffer, index);
+function createFileSource(options) {
+  return new MemoryFileSource(options.root, options.buffer, options.index);
 }
 
 module.exports = { MemoryFileSource, createFileSource };

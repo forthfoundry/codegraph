@@ -35,7 +35,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { logDebug } from '../errors';
-import { type FileSource, readDirVia, readTextVia, statVia } from '../file-source';
+import { type FileSource, existsVia, readDirVia, readTextVia, statVia } from '../file-source';
 import { escapesRoot } from '../utils';
 
 export interface WorkspacePackages {
@@ -436,11 +436,11 @@ export interface ManifestEvidence {
  * (projectRoot-relative posix, as `git ls-files` orders them), and
  * `ignoredEntries`, what git ignores (folders with their trailing slash).
  */
-export function manifestEvidence(projectRoot: string, files: Iterable<string>, ignoredEntries: readonly string[], complete: boolean): ManifestEvidence {
+export function manifestEvidence(projectRoot: string, files: Iterable<string>, ignoredEntries: readonly string[], complete: boolean, source?: FileSource): ManifestEvidence {
   const listed: string[] = [];
   for (const file of files) {
     // A tracked file deleted from disk is still in git's index.
-    if (manifestWalkReaches(file) && fs.existsSync(path.join(projectRoot, file))) listed.push(file);
+    if (manifestWalkReaches(file) && existsVia(source, path.join(projectRoot, file))) listed.push(file);
   }
   const ignored = ignoredEntries.filter((entry) =>
     entry.endsWith('/') ? walkEnters(entry.slice(0, -1).split('/')) : manifestWalkReaches(entry));

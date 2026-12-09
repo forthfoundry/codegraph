@@ -9,7 +9,7 @@
  * back to the sequential path. Kill switch: CODEGRAPH_NO_PARALLEL_RESOLVE=1.
  */
 
-import type { FileSourceDescriptor } from '../file-source';
+import { DiskFileSource, type FileSourceDescriptor } from '../file-source';
 import { Worker } from 'worker_threads';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -267,7 +267,7 @@ export class ResolverPool {
   }
 
   private constructor(workerScript: string, dbPath: string, projectRoot: string | FileSourceDescriptor, size: number, frameworks?: readonly string[]) {
-    const fileSource: FileSourceDescriptor = typeof projectRoot === 'string' ? { kind: 'disk', root: projectRoot } : projectRoot;
+    const fileSource: FileSourceDescriptor = typeof projectRoot === 'string' ? new DiskFileSource(projectRoot).describe() : projectRoot;
     for (let i = 0; i < size; i++) {
       const worker = new Worker(workerScript, { resourceLimits: { maxYoungGenerationSizeMb: WORKER_YOUNG_GENERATION_MB } });
       const started = workerStarted(worker);

@@ -3017,9 +3017,13 @@ export class ReferenceResolver {
     const createPool = (t0: number, why: string, worth?: number): ResolverPool | null => {
       poolEngageTried = true;
       if (!parallel) return null;
+      // Workers rebuild the source from its descriptor; a source that has
+      // none resolves on this thread alone (the same graph, slower).
+      const descriptor = this.source.describe?.() ?? null;
+      if (!descriptor) return null;
       const p = ResolverPool.tryCreate(
         parallel.dbPath,
-        this.source.describe(),
+        descriptor,
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
         worth,
         parallel.beforePool

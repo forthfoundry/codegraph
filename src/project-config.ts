@@ -27,7 +27,7 @@ import { Language } from './types';
 import { isLanguageSupported } from './extraction/grammars';
 import { logWarn } from './errors';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
-import { type FileSource, isDiskSource, sourcePath, toFileSource } from './file-source';
+import { type FileSource, sourcePath, toFileSource } from './file-source';
 
 /** Filename of the project-scoped config, resolved relative to the project root. */
 export const PROJECT_CONFIG_FILENAME = 'codegraph.json';
@@ -380,7 +380,7 @@ function loadParsedConfig(root: string | FileSource): ParsedConfig {
   const source = toFileSource(root);
   // The directory on disk is cached by its path, as it always was; any other
   // source by the source itself, so two trees served at one root never share.
-  const key: string | FileSource = isDiskSource(source) ? source.root : source;
+  const key: string | FileSource = source.worktree ? source.root : source;
 
   let mtimeMs: number;
   try {

@@ -29,7 +29,7 @@ import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns
 import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, lexicalPathWithinRoot, normalizePath, isMissingPathError, escapesRoot } from '../utils';
-import { type FileSource, type FileSourceStat, isDiskSource, relativeToSource, sourcePath, toFileSource } from '../file-source';
+import { type FileSource, type FileSourceListing, type FileSourceStat, registerWorktreeLister, relativeToSource, sourcePath, toFileSource } from '../file-source';
 import ignore, { Ignore } from 'ignore';
 import { detectFrameworks, getFrameworkResolver } from '../resolution/frameworks';
 import { declaredDependencies } from '../resolution/frameworks/package-deps';
@@ -673,18 +673,21 @@ function listGitIgnoredDirectories(rootDir: string, sink?: string[]): string[] {
  * doesn't make it project code; the explicit `.gitignore` negation is the only
  * opt-in).
  */
-export function buildDefaultIgnore(rootDir: string | FileSource): Ignore {
+export function buildDefaultIgnore(rootDir: string | FileSource, dir = ''): Ignore {
   const source = toFileSource(rootDir);
   const ig = ignore().add(DEFAULT_IGNORE_PATTERNS);
   const projectRules = ignore();
-  if (source.exists('.gitignore')) {
-    const patterns = readGitignorePatterns(sourcePath(source, '.gitignore'), () => source.readFile('.gitignore'));
+  // `dir` (a folder of the source, trailing-slashed or '') is the root of the
+  // rules: an embedded repository's own.
+  const gitignore = dir ? path.posix.join(dir, '.gitignore') : '.gitignore';
+  if (source.exists(gitignore)) {
+    const patterns = readGitignorePatterns(sourcePath(source, gitignore), () => source.readFile(gitignore));
     ig.add(patterns);
     projectRules.add(patterns);
   }
   // `.git/info/exclude` and `core.excludesFile` are a working tree's: a source
   // that is not one has no git around it to ask.
-  const extra = source.worktree ? readGitExcludeExtraPatterns(source.worktree.dir) : '';
+  const extra = source.worktree ? readGitExcludeExtraPatterns(dir ? path.join(source.worktree.dir, dir) : source.worktree.dir) : '';
   if (extra) {
     ig.add(extra);
     projectRules.add(extra);
@@ -849,7 +852,7 @@ function collectIncludedFiles(
     const dirRel = relativeToSource(source, absDir);
     let realDir: string;
     try {
-      realDir = isDiskSource(source) ? walkRealpath(absDir) : source.realpath(dirRel);
+      realDir = source.worktree ? walkRealpath(path.join(source.worktree.dir, dirRel)) : source.realpath(dirRel);
     } catch {
       return;
     }
@@ -1273,22 +1276,34 @@ export class ScopeIgnore {
  */
 export function buildScopeIgnore(rootDir: string, embeddedRoots?: Iterable<string>, ignoredEntries?: string[]): ScopeIgnore {
   const roots = embeddedRoots ? [...embeddedRoots] : discoverEmbeddedRepoRoots(rootDir);
-  const include = loadIncludeMatcher(rootDir);
-  // The root matcher has defaults + root `.gitignore` + info/exclude +
-  // core.excludesFile. The ignored-untracked directories git reports join
-  // them, so nested `.gitignore` effects prune the watcher identically to the
-  // indexer (#1728) — as literal paths, not patterns (#2849).
-  return new ScopeIgnore(
-    buildDefaultIgnore(rootDir),
-    roots.map((root) => ({ root, matcher: buildDefaultIgnore(path.join(rootDir, root)) })),
-    loadExcludeMatcher(rootDir),
-    include,
-    include ? includeStaticRoots(loadIncludePatterns(rootDir)) : [],
+  return scopeIgnoreFor(
+    toFileSource(rootDir),
+    roots,
     new Set(listGitIgnoredDirectories(rootDir, ignoredEntries)),
     // The scanner hands in the embedded roots it found, and filters a list
     // git made, which holds no worktree's files. Everyone else (the watcher,
     // a scoped sync) is handed single paths and has to ask.
     embeddedRoots ? null : new LinkedWorktreeProbe(rootDir),
+  );
+}
+
+/**
+ * The scope matcher over `source`: the root matcher has defaults + root
+ * `.gitignore` (+ info/exclude and core.excludesFile in a working tree); the
+ * ignored directories the listing reported join them, so nested `.gitignore`
+ * effects prune the watcher identically to the indexer (#1728), as literal
+ * paths, not patterns (#2849). Each embedded root gets its own rules.
+ */
+function scopeIgnoreFor(source: FileSource, embeddedRoots: string[], ignoredDirectories: ReadonlySet<string>, linkedWorktrees: LinkedWorktreeProbe | null): ScopeIgnore {
+  const include = loadIncludeMatcher(source);
+  return new ScopeIgnore(
+    buildDefaultIgnore(source),
+    embeddedRoots.map((root) => ({ root, matcher: buildDefaultIgnore(source, root) })),
+    loadExcludeMatcher(source),
+    include,
+    include ? includeStaticRoots(loadIncludePatterns(source)) : [],
+    ignoredDirectories,
+    linkedWorktrees,
   );
 }
 
@@ -1694,60 +1709,79 @@ function gitRepoPrefix(dir: string): string {
 }
 
 /**
- * Get all files visible to git (tracked + untracked but not ignored).
- * Respects .gitignore at all levels (root, subdirectories) and descends into
- * embedded (nested, non-submodule) git repos. Returns null on failure
- * (non-git project) so callers can fall back to a filesystem walk.
+ * What `git ls-files` lists in the working tree at `rootDir`: tracked plus
+ * untracked-not-ignored files, the embedded (nested, non-submodule) repos it
+ * descends into, and the folders git reports ignored. The disk source's
+ * {@link FileSource.listFiles}. Null when the root is gitignored by an
+ * enclosing repo (the walk handles it); throws when git can't answer (no git,
+ * not a checkout, a timeout), which the caller also takes as "walk".
  */
-function getGitVisibleFiles(source: FileSource, onManifestEvidence?: (evidence: ManifestEvidence) => void): Set<string> | null {
-  // `git ls-files` lists a working tree. Any other source is walked.
-  if (!source.worktree) return null;
-  const rootDir = source.worktree.dir;
+function worktreeListing(rootDir: string): FileSourceListing | null {
+  // Check if the project directory is gitignored by a parent repo.
+  // When rootDir lives inside a parent git repo that ignores it,
+  // `git ls-files` returns nothing — fall back to filesystem walk.
+  const gitRoot = execFileSync(
+    'git',
+    ['rev-parse', '--show-toplevel'],
+    { cwd: rootDir, encoding: 'utf-8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+  ).trim();
+
+  if (path.resolve(gitRoot) !== path.resolve(rootDir) && isIgnoredByEnclosingRepo(rootDir)) {
+    // Directory is gitignored by parent repo — fall back to filesystem walk
+    logDebug('project root is gitignored by a parent repo — falling back to filesystem walk', {
+      rootDir,
+      gitRoot,
+    });
+    return null;
+  }
+
+  const files = new Set<string>();
+  const embeddedRoots = new Set<string>();
+  const gitlinks: string[] = [];
+  collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks);
+  const ignoredEntries: string[] = [];
+  const ignoredDirectories = listGitIgnoredDirectories(rootDir, ignoredEntries);
+  return {
+    files,
+    embeddedRoots,
+    ignoredDirectories,
+    ignoredEntries,
+    // Embedded repositories and submodules keep their untracked files to
+    // themselves, so git's listings then leave out files a manifest walk reads.
+    complete: embeddedRoots.size === 0 && gitlinks.length === 0 && !fs.existsSync(path.join(gitRoot, '.gitmodules')),
+  };
+}
+registerWorktreeLister(worktreeListing);
+
+/**
+ * The files a source lists itself (see {@link FileSource.listFiles}), in
+ * scope: the built-in default ignores and the root's ignore files apply to
+ * listed files too, since committing a dependency/build dir doesn't make it
+ * project code (a `.gitignore` negation such as `!vendor/` is the explicit
+ * opt-in, #407); files inside an EMBEDDED repo are matched against that
+ * repo's own rules (#514); `codegraph.json` `exclude` drops and `include`
+ * adds. Null when the source lists nothing, so the caller walks.
+ */
+function listedSourceFiles(source: FileSource, onManifestEvidence?: (evidence: ManifestEvidence) => void): Set<string> | null {
+  if (!source.listFiles) return null;
   try {
-    // Check if the project directory is gitignored by a parent repo.
-    // When rootDir lives inside a parent git repo that ignores it,
-    // `git ls-files` returns nothing — fall back to filesystem walk.
-    const gitRoot = execFileSync(
-      'git',
-      ['rev-parse', '--show-toplevel'],
-      { cwd: rootDir, encoding: 'utf-8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
-    ).trim();
-
-    if (path.resolve(gitRoot) !== path.resolve(rootDir) && isIgnoredByEnclosingRepo(rootDir)) {
-      // Directory is gitignored by parent repo — fall back to filesystem walk
-      logDebug('project root is gitignored by a parent repo — falling back to filesystem walk', {
-        rootDir,
-        gitRoot,
-      });
-      return null;
-    }
-
-    const files = new Set<string>();
-    const embeddedRoots = new Set<string>();
-    const gitlinks: string[] = [];
-    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks);
-    // Apply built-in default ignores uniformly — to tracked files too, since
-    // committing a dependency/build dir doesn't make it project code. A
-    // `.gitignore` negation (e.g. `!vendor/`) is the explicit opt-in. (issue #407)
-    // Files inside an EMBEDDED repo are matched against that repo's own rules,
-    // not the parent's: the parent's .gitignore hides the child repo from git,
-    // not from the index. (#514)
-    const ignoredEntries: string[] | undefined = onManifestEvidence ? [] : undefined;
-    const ig = buildScopeIgnore(rootDir, embeddedRoots, ignoredEntries);
-    // What git's listings say about the package manifests the workspace walk
-    // reads, taken from the lists this scan made anyway: every file git
-    // lists, before any scope rule, and what it ignores. A full sync compares
-    // it with what the last walk found (see trustedManifestList).
-    if (onManifestEvidence) {
-      onManifestEvidence(manifestEvidence(rootDir, files, ignoredEntries!,
-        embeddedRoots.size === 0 && gitlinks.length === 0 && !fs.existsSync(path.join(gitRoot, '.gitmodules'))));
+    const listing = source.listFiles();
+    if (!listing) return null;
+    const files = listing.files instanceof Set ? listing.files as Set<string> : new Set(listing.files);
+    const ig = scopeIgnoreFor(source, [...(listing.embeddedRoots ?? [])], new Set(listing.ignoredDirectories ?? []), null);
+    // What the listing says about the package manifests the workspace walk
+    // reads, taken from the lists this scan made anyway: every file listed,
+    // before any scope rule, and what is ignored. A full sync compares it with
+    // what the last walk found (see trustedManifestList).
+    if (onManifestEvidence && listing.ignoredEntries) {
+      onManifestEvidence(manifestEvidence(source.root, files, listing.ignoredEntries, listing.complete ?? false, source));
     }
     const visible = new Set([...files].filter((f) => !ig.ignores(f)));
     // Force-include first-party source the project whitelisted in
     // `codegraph.json` `include`. These are gitignored, so `git ls-files` never
-    // listed them above — discover them directly off disk and add them. (The
-    // common SVN+Git dual-VCS case: source committed to SVN, gitignored out of
-    // Git, but still wanted in the graph.)
+    // listed them above — discover them directly and add them. (The common
+    // SVN+Git dual-VCS case: source committed to SVN, gitignored out of Git,
+    // but still wanted in the graph.)
     for (const f of collectIncludedFilesForRoot(source)) visible.add(f);
     return visible;
   } catch (error) {
@@ -1761,7 +1795,7 @@ function getGitVisibleFiles(source: FileSource, onManifestEvidence?: (evidence: 
     // existing CODEGRAPH_DEBUG gate so a future report can confirm or rule out
     // the fallback in one step.
     logDebug('git-based file listing unavailable — falling back to filesystem walk', {
-      rootDir,
+      rootDir: source.root,
       error: error instanceof Error ? error.message : String(error),
     });
     return null;
@@ -2048,7 +2082,7 @@ export function scanDirectory(
   const overrides = loadExtensionOverrides(source);
 
   // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(source);
+  const gitFiles = listedSourceFiles(source);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
@@ -2102,7 +2136,7 @@ export async function scanDirectoryAsync(
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(source);
 
-  const gitFiles = getGitVisibleFiles(source, onManifestEvidence);
+  const gitFiles = listedSourceFiles(source, onManifestEvidence);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
@@ -2366,19 +2400,18 @@ function pairReindexedNodes(
  * Extraction orchestrator
  */
 /**
- * The bounded read of a file the index is about to parse. On disk it reads
- * `fullPath`, the path the containment check resolved (a link followed, #935),
- * as it always has; any other source reads the project-relative `rel`.
+ * The bounded read of a file the index is about to parse, asynchronous as the
+ * batch reader always was. A link is followed (#935): on disk the path read
+ * is the one the containment check accepted.
  */
-async function readIndexedSource(source: FileSource, fullPath: string, rel: string): Promise<{ stats: IndexedFileStats; bytes: Buffer | null }> {
-  if (isDiskSource(source)) return readBoundedSource(fullPath);
-  const read = source.readBoundedAsync ? await source.readBoundedAsync(rel) : source.readBounded(rel);
+async function readIndexedSource(source: FileSource, rel: string): Promise<{ stats: IndexedFileStats; bytes: Buffer | null }> {
+  const read = await source.readBoundedAsync(rel);
   return { stats: read.stat, bytes: read.bytes };
 }
 
 /** The stat a retried file's row is stored from. Throws when nothing is at `rel`. */
 async function statIndexedSource(source: FileSource, rel: string): Promise<IndexedFileStats> {
-  if (isDiskSource(source)) return fsp.stat(path.join(source.root, rel));
+  if (source.worktree) return fsp.stat(path.join(source.worktree.dir, rel));
   const stat = source.stat(rel);
   if (!stat) throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${rel}'`), { code: 'ENOENT' });
   return stat;
@@ -3131,7 +3164,7 @@ export class ExtractionOrchestrator {
             // Stat first: a file over the size limit is stored as skipped
             // without ever being read or decoded (#1910), so ten oversize
             // fixtures in one I/O batch no longer cost their size in RSS.
-            const { stats, bytes } = await readIndexedSource(source, fullPath, fp);
+            const { stats, bytes } = await readIndexedSource(source, fp);
             if (bytes === null) {
               return { filePath: fp, content: oversizeStamp(stats.size), stats, error: null as Error | null };
             }
@@ -3311,7 +3344,7 @@ export class ExtractionOrchestrator {
             : lexicalPathWithinRoot(this.rootDir, filePath);
           if (!fullPath) continue;
           // Bounded like the first read: the file may have grown since (#1910).
-          const bytes = (await readIndexedSource(source, fullPath, filePath)).bytes;
+          const bytes = (await readIndexedSource(source, filePath)).bytes;
           if (bytes === null) continue;
           content = bytes.toString('utf8');
         } catch {
@@ -3367,7 +3400,7 @@ export class ExtractionOrchestrator {
               ? validatePathWithinRoot(this.rootDir, filePath)
               : lexicalPathWithinRoot(this.rootDir, filePath);
             if (!fullPath) continue;
-            const bytes = (await readIndexedSource(source, fullPath, filePath)).bytes;
+            const bytes = (await readIndexedSource(source, filePath)).bytes;
             if (bytes === null) continue;
             fullContent = bytes.toString('utf8');
           } catch {

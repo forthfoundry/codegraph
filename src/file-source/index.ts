@@ -18,14 +18,16 @@
  * - A missing path is reported as fs reports it: `stat`/`lstat` return null,
  *   `exists` returns false, the rest throw an error whose `code` is `ENOENT`
  *   (or `ENOTDIR` when a folder on the way is a file).
- * - `describe()` returns a structured-cloneable descriptor that
- *   {@link createFileSource} turns back into the same source, which is how a
- *   resolver worker thread reads the same tree as the main thread.
+ * - `describe()`, when a source has it, returns a structured-cloneable
+ *   descriptor that {@link createFileSource} turns back into the same source,
+ *   which is how a resolver worker thread reads the same tree.
+ * - `listFiles()`, when a source has it, lists the files to index instead of
+ *   the engine walking the tree.
  *
  * What only a real working tree on local disk has (git processes, `.git`
  * directory probes, realpath-based symlink containment) is the optional
- * {@link FileSource.worktree} capability: a source without it skips every one
- * of those probes, which is what a plain directory with no git around it gets.
+ * {@link FileSource.worktree} capability. The engine never asks which class a
+ * source is: it asks for the capabilities it needs.
  */
 
 import * as fs from 'fs';
@@ -55,30 +57,84 @@ export interface FileSourceBoundedRead {
 }
 
 /**
- * The serialisable form of a source, posted to a worker thread. It must survive
- * `structuredClone` (so it may carry a `SharedArrayBuffer`). `kind: 'disk'` is
- * built in; any other kind names, in `module`, an absolute path to a CommonJS
- * module whose `createFileSource(descriptor)` export rebuilds the source.
+ * How a worker thread rebuilds a source: it `require`s `module` (an absolute
+ * path, or a specifier the worker can resolve) and calls its `export` (default
+ * `createFileSource`) with `options`, which must survive `structuredClone`
+ * (plain data, typed arrays, `SharedArrayBuffer`s). The factory returns the
+ * source, or a promise is NOT accepted: it is called synchronously.
  */
 export interface FileSourceDescriptor {
-  kind: string;
-  root: string;
-  /** Absolute path of the module that rebuilds a non-disk source (`require(module).createFileSource(descriptor)`). */
-  module?: string;
-  /** Whatever the source needs to rebuild itself: plain data, typed arrays, `SharedArrayBuffer`s. */
-  data?: unknown;
+  module: string;
+  export?: string;
+  options?: unknown;
+}
+
+/**
+ * The files a source lists itself, instead of being walked (see
+ * {@link FileSource.listFiles}). Every path is project-relative and
+ * `/`-separated. What the engine does with the listing is the same for every
+ * source: the built-in default ignores, the root `.gitignore`, `codegraph.json`
+ * `exclude`/`include` and the source-file filter all apply after it.
+ */
+export interface FileSourceListing {
+  /** Every file the source holds that may be indexed: for a git tree, its tracked (and untracked, not ignored) files. */
+  files: Iterable<string>;
+  /**
+   * Roots of nested repositories, trailing-slashed (`vendor/lib/`): paths
+   * under one are judged by that root's own `.gitignore`, not the project's.
+   */
+  embeddedRoots?: Iterable<string>;
+  /** Folders the source itself reports as ignored, trailing-slashed: everything under them is out of scope. */
+  ignoredDirectories?: Iterable<string>;
+  /**
+   * What the source reports as ignored, folders with a trailing slash and
+   * files without, and whether `files` holds everything a manifest walk would
+   * read. Given both, the index records where the package manifests are so a
+   * later sync can skip the walk (git working trees only today).
+   */
+  ignoredEntries?: readonly string[];
+  complete?: boolean;
 }
 
 /**
  * A working tree on local disk. Present only on a source whose files ARE the
- * directory `dir`: the index path runs `git` there (`git ls-files`, `.git/info/exclude`,
- * `core.excludesFile`, embedded repositories, sparse checkout, `HEAD`) and checks
- * symlinks against it with `realpath`. A source without it gets none of that.
+ * directory `dir`: the engine may then read `path.join(dir, rel)` with `fs`
+ * directly, runs `git` there (status, `HEAD`, sparse checkout) and checks
+ * symlinks against it with `realpath`. A source without it gets none of that,
+ * which is what a directory with no git around it gets.
  */
 export interface FileSourceWorktree {
   readonly dir: string;
 }
 
+/**
+ * Where a full index reads the project's files.
+ *
+ * Paths: every method takes a project-relative, `/`-separated path; `''` (or
+ * `'.'`) is the root. A path that leaves the root (`../x`) names nothing for a
+ * source that is not on disk. No method takes an absolute path.
+ *
+ * What a method does with each kind of path:
+ *
+ * | path is…          | stat / lstat        | exists | readFile / readBounded(Async) | readDir        | realpath |
+ * |-------------------|---------------------|--------|-------------------------------|----------------|----------|
+ * | missing           | null                | false  | throws, `code: 'ENOENT'`      | throws ENOENT  | throws ENOENT |
+ * | a regular file    | `kind: 'file'`      | true   | its bytes                     | throws ENOTDIR | a path   |
+ * | a directory       | `kind: 'directory'` | true   | throws, `code: 'ENOTSUP'`     | its entries    | a path   |
+ * | a symlink         | stat: the target's; lstat: `'symlink'` | target exists | the target's | the target's | the target's |
+ *
+ * (`ENOTDIR` instead of `ENOENT` when a folder on the way is a file, as on disk.)
+ *
+ * Stored in the graph: `files.size` and `files.modified_at` come from the
+ * stat (`size`, `mtimeMs`) a file is read with, and the module-config
+ * snapshot records `mtimeMs` and `size` of the build configs it read. The
+ * same bytes, size and mtime give the same index from any source.
+ *
+ * Sync and async: resolution reads deep inside synchronous code, so every
+ * read has a synchronous form. The extraction batch reader reads with
+ * `readBoundedAsync`, which a source may implement natively and its sync
+ * reads through a slower bridge.
+ */
 export interface FileSource {
   /** The absolute path the project-relative paths are relative to. Path arithmetic only; it may not exist. */
   readonly root: string;
@@ -95,12 +151,18 @@ export interface FileSource {
   readFile(rel: string): Buffer;
   /**
    * The stat of the regular file `rel` and, when it is at most `maxBytes`
-   * long, its bytes. Never holds more than `maxBytes + 1` bytes. Throws when
-   * `rel` is missing or not a regular file.
+   * long (default: the source-file limit, 4 MB), its bytes. Throws when `rel`
+   * is missing or not a regular file.
    */
   readBounded(rel: string, maxBytes?: number): FileSourceBoundedRead;
-  /** {@link readBounded}, without blocking the thread where the source can. */
-  readBoundedAsync?(rel: string, maxBytes?: number): Promise<FileSourceBoundedRead>;
+  /** {@link readBounded}, asynchronously: what the extraction batch reader uses. */
+  readBoundedAsync(rel: string, maxBytes?: number): Promise<FileSourceBoundedRead>;
+  /**
+   * Optional: the text of the regular file `rel` decoded with `encoding`, or
+   * null when it is not a regular file or is over `maxBytes`. Throws when
+   * nothing is there. Without it the engine uses `readBounded`.
+   */
+  readText?(rel: string, encoding: BufferEncoding, maxBytes: number): string | null;
   /** The entries of the directory `rel`, in no particular order. Throws when it is not a readable directory. */
   readDir(rel: string): FileSourceDirent[];
   /**
@@ -110,8 +172,17 @@ export interface FileSource {
    * the tree on disk). Throws when `rel` does not exist.
    */
   realpath(rel: string): string;
-  /** The descriptor {@link createFileSource} rebuilds this source from, in a worker thread. */
-  describe(): FileSourceDescriptor;
+  /**
+   * Optional: the files the source lists itself. Null (or no method) means
+   * "walk me": the engine walks `readDir` with the default ignores and every
+   * `.gitignore` it meets. A throw is taken as null.
+   */
+  listFiles?(): FileSourceListing | null;
+  /**
+   * Optional: how a worker thread rebuilds this source. A source with no
+   * descriptor is resolved on the main thread alone: the same graph, slower.
+   */
+  describe?(): FileSourceDescriptor | null;
 }
 
 /** `rel` as a path under `root`: `''` and `'.'` are the root itself. */
@@ -193,9 +264,48 @@ export class DiskFileSource implements FileSource {
     return fs.realpathSync(this.abs(rel));
   }
 
-  describe(): FileSourceDescriptor {
-    return { kind: 'disk', root: this.root };
+  /** The one-open read the engine always made: a second lookup of the path is a quarter of the read. */
+  readText(rel: string, encoding: BufferEncoding, maxBytes: number): string | null {
+    return maxBytes === MAX_SOURCE_FILE_SIZE_BYTES ? readSourceText(this.abs(rel), encoding) : readTextBounded(this, rel, encoding, maxBytes);
   }
+
+  /** What `git ls-files` lists in this working tree (embedded repositories and submodules included); null when it is no git checkout. */
+  listFiles(): FileSourceListing | null {
+    if (!worktreeLister) throw new Error('The working-tree listing is not loaded');
+    return worktreeLister(this.root);
+  }
+
+  describe(): FileSourceDescriptor {
+    return { module: __filename, export: 'createDiskFileSource', options: { root: this.root } };
+  }
+}
+
+/** What a worker calls to rebuild a {@link DiskFileSource} from its descriptor. */
+export function createDiskFileSource(options: { root: string }): FileSource {
+  return new DiskFileSource(options.root);
+}
+
+/**
+ * The git listing of a working tree, which lives with the scanner in
+ * src/extraction (it shares the scanner's ignore machinery). Registered by
+ * that module when it loads, so this module stays light for the read path.
+ */
+let worktreeLister: ((dir: string) => FileSourceListing | null) | null = null;
+
+/** @internal Called once by src/extraction. */
+export function registerWorktreeLister(lister: (dir: string) => FileSourceListing | null): void {
+  worktreeLister = lister;
+}
+
+function readTextBounded(source: FileSource, rel: string, encoding: BufferEncoding, maxBytes: number): string | null {
+  let read: FileSourceBoundedRead;
+  try {
+    read = source.readBounded(rel, maxBytes);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOTSUP') return null;
+    throw err;
+  }
+  return read.bytes === null ? null : read.bytes.toString(encoding);
 }
 
 /** The source of `rootOrSource`: itself, or the directory it names on disk. */
@@ -211,27 +321,24 @@ export function contextFileSource(context: { getProjectRoot(): string; getFileSo
   return context.getFileSource?.() ?? new DiskFileSource(context.getProjectRoot());
 }
 
-/** Whether `source` is the plain directory on disk, so code that may only run there (git, realpath containment) can. */
-export function isDiskSource(source: FileSource): source is DiskFileSource {
-  return source instanceof DiskFileSource;
-}
-
 /**
  * Rebuild a source from its {@link FileSource.describe} descriptor: in a
- * worker thread, the same tree the main thread reads. `disk` is built in;
- * another kind is rebuilt by its `module`'s `createFileSource` export.
+ * worker thread, the same tree the main thread reads. The descriptor's module
+ * is `require`d and its factory called with the options.
  */
 export function createFileSource(descriptor: FileSourceDescriptor): FileSource {
-  if (descriptor.kind === 'disk') return new DiskFileSource(descriptor.root);
-  if (!descriptor.module) {
-    throw new Error(`Cannot rebuild a '${descriptor.kind}' file source: its descriptor names no module`);
-  }
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const factory = (require(descriptor.module) as { createFileSource?: (d: FileSourceDescriptor) => FileSource }).createFileSource;
+  const exportName = descriptor.export ?? 'createFileSource';
+  // This module's own factories (the disk source) need no require: under a
+  // TypeScript test runner `__filename` names a .ts file.
+  const mod: Record<string, unknown> = path.resolve(descriptor.module) === __filename
+    ? { createDiskFileSource }
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    : (require(descriptor.module) as Record<string, unknown>);
+  const factory = mod[exportName];
   if (typeof factory !== 'function') {
-    throw new Error(`Cannot rebuild a '${descriptor.kind}' file source: ${descriptor.module} exports no createFileSource`);
+    throw new Error(`Cannot rebuild a file source: ${descriptor.module} exports no function '${exportName}'`);
   }
-  return factory(descriptor);
+  return (factory as (options: unknown) => FileSource)(descriptor.options);
 }
 
 /**
@@ -240,16 +347,9 @@ export function createFileSource(descriptor: FileSourceDescriptor): FileSource {
  * size limit). Throws what a failed read throws (a missing file included).
  */
 export function readSourceTextFrom(source: FileSource, rel: string, encoding: BufferEncoding = 'utf-8'): string | null {
-  // On disk, the one-open read it always was (a second lookup of the path is a quarter of the read).
-  if (isDiskSource(source)) return readSourceText(sourcePath(source, rel), encoding);
-  let read: FileSourceBoundedRead;
-  try {
-    read = source.readBounded(rel);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOTSUP') return null;
-    throw err;
-  }
-  return read.bytes === null ? null : read.bytes.toString(encoding);
+  return source.readText
+    ? source.readText(rel, encoding, MAX_SOURCE_FILE_SIZE_BYTES)
+    : readTextBounded(source, rel, encoding, MAX_SOURCE_FILE_SIZE_BYTES);
 }
 
 /** `readRegularFileSync(file, encoding)` for a source. */
