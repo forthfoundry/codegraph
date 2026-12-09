@@ -4,7 +4,6 @@
  * Coordinates all reference resolution strategies.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
 import { QueryBuilder } from '../db/queries';
@@ -64,7 +63,8 @@ import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
+import { type FileSource, readDirVia, readSourceTextFrom, readTextVia, realpathVia, relativeToSource, statVia, toFileSource } from '../file-source';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
@@ -330,13 +330,14 @@ export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSn
 }
 
 /** Each of `files` (absolute) as the project sees it now, keyed by its project-relative path. */
-function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, previous: ModuleConfigSnapshot): ModuleConfigSnapshot {
+function moduleConfigSnapshot(source: FileSource, files: Iterable<string>, previous: ModuleConfigSnapshot): ModuleConfigSnapshot {
+  const projectRoot = source.root;
   const snapshot: ModuleConfigSnapshot = {};
   for (const abs of files) {
     const rel = path.relative(projectRoot, abs).replace(/\\/g, '/');
     // A config outside the project (an `extends` into node_modules or a parent
     // folder) is read where it is; the key stays relative so the index moves.
-    snapshot[rel] = moduleConfigEntry(abs, previous[rel], projectRoot);
+    snapshot[rel] = moduleConfigEntry(abs, previous[rel], source);
   }
   return snapshot;
 }
@@ -347,15 +348,15 @@ function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, prev
  * a compile database runs to megabytes, and a Cargo workspace to a manifest per
  * crate.
  */
-function moduleConfigEntry(abs: string, previous: string | undefined, projectRoot: string): string {
-  let stat: fs.Stats | undefined;
+function moduleConfigEntry(abs: string, previous: string | undefined, source: FileSource): string {
+  let stat: ReturnType<typeof statVia> | undefined;
   try {
-    stat = fs.statSync(abs, { throwIfNoEntry: false });
+    stat = statVia(source, abs);
   } catch { /* a file that can't be looked at is not there */ }
   // (A FIFO under one of these names would park the read.)
-  if (!stat?.isFile()) return 'absent';
+  if (stat?.kind !== 'file') return 'absent';
   const stamp = `${stat.mtimeMs}:${stat.size}`;
-  return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(abs, projectRoot)}@${stamp}`;
+  return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(abs, source)}@${stamp}`;
 }
 
 /**
@@ -366,21 +367,22 @@ function moduleConfigEntry(abs: string, previous: string | undefined, projectRoo
  * or a build that writes its database again moves no import, and would re-open
  * every one.
  */
-function moduleConfigDigest(abs: string, projectRoot: string): string {
+function moduleConfigDigest(abs: string, source: FileSource): string {
+  const projectRoot = source.root;
   const file = path.basename(abs);
   // A codegraph.json counts for its `webRoot` alone, which places a PHP
   // include of `$_SERVER['DOCUMENT_ROOT'] . '/x.php'` (#3298). One that sets
   // none reads as no file, so writing one to `exclude` a folder, or a snapshot
   // from before it counted, re-opens nothing.
   if (file === PROJECT_CONFIG_FILENAME) {
-    const webRoot = loadWebRoot(path.dirname(abs));
+    const webRoot = loadWebRoot(path.resolve(path.dirname(abs)) === path.resolve(projectRoot) ? source : path.dirname(abs));
     return webRoot === null ? 'absent' : createHash('sha256').update(`webRoot=${webRoot}`).digest('hex').slice(0, 16);
   }
-  const read = file === 'go.mod' ? loadGoModule(path.dirname(abs))?.modulePath ?? ''
-    : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
-    : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
-    : file === 'package.json' ? packageJsonMainOf(abs)
-    : aliasConfigFields(abs) ?? '';
+  const read = file === 'go.mod' ? loadGoModule(path.dirname(abs), source)?.modulePath ?? ''
+    : file === 'Cargo.toml' ? cargoManifestDigestText(abs, source)
+    : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot, source) ?? []).join('\n')
+    : file === 'package.json' ? packageJsonMainOf(abs, source)
+    : aliasConfigFields(abs, source) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
 }
 
@@ -389,9 +391,9 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
  * missing, not a regular file (a FIFO or a device would block or flood the
  * read), over the source size limit, or not a JSON object.
  */
-function readPackageJson(abs: string): Record<string, unknown> | null {
+function readPackageJson(abs: string, source: FileSource): Record<string, unknown> | null {
   try {
-    const text = readSourceText(abs);
+    const text = readSourceTextFrom(source, relativeToSource(source, abs));
     if (text === null) return null;
     const json = JSON.parse(text.replace(/^\uFEFF/, '')) as unknown;
     return json && typeof json === 'object' && !Array.isArray(json) ? json as Record<string, unknown> : null;
@@ -404,17 +406,17 @@ function readPackageJson(abs: string): Record<string, unknown> | null {
 const LOCAL_DEPENDENCY_SPEC = /^(?:(?:workspace|file|link|portal):|\.{1,2}\/|~\/|\/)/;
 
 /** A folder's `package.json` `main`, which a relative import of the folder loads (see `relativeDirectoryMain`). */
-function packageJsonMainOf(abs: string): string {
+function packageJsonMainOf(abs: string, source: FileSource): string {
   try {
-    return packageJsonMain(fs.readFileSync(abs, 'utf-8')) ?? '';
+    return packageJsonMain(readTextVia(source, abs)) ?? '';
   } catch {
     return '';
   }
 }
 
-function cargoManifestDigestText(abs: string): string {
+function cargoManifestDigestText(abs: string, source: FileSource): string {
   try {
-    return cargoManifestFields(fs.readFileSync(abs, 'utf-8'));
+    return cargoManifestFields(readTextVia(source, abs));
   } catch {
     return '';
   }
@@ -454,6 +456,8 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
  */
 export class ReferenceResolver {
   private projectRoot: string;
+  /** Where resolution reads the project's files: the directory on disk unless the resolver was given another source. */
+  private readonly source: FileSource;
   private queries: QueryBuilder;
   private context: ResolutionContext;
   private frameworks: FrameworkResolver[] = [];
@@ -588,8 +592,9 @@ export class ReferenceResolver {
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
 
-  constructor(projectRoot: string, queries: QueryBuilder) {
-    this.projectRoot = projectRoot;
+  constructor(projectRoot: string | FileSource, queries: QueryBuilder) {
+    this.source = toFileSource(projectRoot);
+    this.projectRoot = this.source.root;
     this.queries = queries;
 
     const limit = resolveCacheLimit();
@@ -929,7 +934,7 @@ export class ReferenceResolver {
       found = this.goModuleByDir.get(dir);
       if (found !== undefined) break;
       walked.push(dir);
-      found = loadGoModule(path.join(this.projectRoot, dir));
+      found = loadGoModule(path.join(this.projectRoot, dir), this.source);
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
       dir = goDirOf(dir);
@@ -966,13 +971,12 @@ export class ReferenceResolver {
     if (this.fileCache.has(filePath)) {
       return this.fileCache.get(filePath)!;
     }
-    const fullPath = path.join(this.projectRoot, filePath);
     try {
       // Import resolvers may follow package metadata to an archive (`file:*.har`,
       // for example). Reject anything extraction would not accept before UTF-8
       // decoding can multiply a large binary blob into gigabytes of V8 heap.
       // Read for names, never for a megabyte of hex (see withoutLongRuns).
-      const source = readSourceText(fullPath);
+      const source = readSourceTextFrom(this.source, filePath);
       const content = source === null ? null : withoutLongRuns(source);
       this.fileCache.set(filePath, content);
       return content;
@@ -1002,11 +1006,10 @@ export class ReferenceResolver {
 
   private fileContainsNow(filePath: string, needle: string): boolean {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
-    const fullPath = path.join(this.projectRoot, filePath);
     try {
-      const stats = fs.statSync(fullPath);
-      if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
-      return fs.readFileSync(fullPath).includes(needle);
+      const stats = this.source.stat(filePath);
+      if (!stats || stats.kind !== 'file' || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
+      return this.source.readFile(filePath).includes(needle);
     } catch {
       return false;
     }
@@ -1016,7 +1019,7 @@ export class ReferenceResolver {
   private scanFile(filePath: string): string | null {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
     try {
-      const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
+      const source = readSourceTextFrom(this.source, filePath, 'latin1');
       return source === null ? null : withoutLongRuns(source);
     } catch {
       return null;
@@ -1224,7 +1227,7 @@ export class ReferenceResolver {
         let exists = false;
         if (fullPath !== null) {
           try {
-            exists = fs.existsSync(fullPath);
+            exists = this.source.exists(relativeToSource(this.source, fullPath));
           } catch (error) {
             logDebug('Error checking file existence', { filePath, error: String(error) });
           }
@@ -1252,6 +1255,7 @@ export class ReferenceResolver {
       },
 
       getProjectRoot: () => this.projectRoot,
+      getFileSource: () => this.source,
 
       getAllFiles: () => {
         return this.queries.getAllFilePaths();
@@ -1262,9 +1266,8 @@ export class ReferenceResolver {
           ? this.projectRoot
           : path.join(this.projectRoot, relativePath);
         try {
-          return fs
-            .readdirSync(target, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory())
+          return readDirVia(this.source, target)
+            .filter((entry) => entry.kind === 'directory')
             .map((entry) => entry.name);
         } catch (error) {
           logDebug('Failed to list directory for resolution', {
@@ -1378,7 +1381,7 @@ export class ReferenceResolver {
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = loadProjectAliases(this.projectRoot, this.moduleConfigFiles);
+          this.projectAliases = loadProjectAliases(this.projectRoot, this.moduleConfigFiles, this.source);
         }
         return this.projectAliases;
       },
@@ -1395,8 +1398,8 @@ export class ReferenceResolver {
           }
           walked.push(dir);
           const abs = path.join(this.projectRoot, dir);
-          if (['tsconfig.json', 'jsconfig.json'].some((name) => fs.existsSync(path.join(abs, name)))) {
-            const aliases = loadProjectAliases(abs, this.moduleConfigFiles);
+          if (['tsconfig.json', 'jsconfig.json'].some((name) => this.source.exists(relativeToSource(this.source, path.join(abs, name))))) {
+            const aliases = loadProjectAliases(abs, this.moduleConfigFiles, this.source);
             if (aliases) {
               found = aliases;
               break;
@@ -1423,7 +1426,7 @@ export class ReferenceResolver {
 
       getWorkspacePackages: () => {
         if (this.workspacePackages === undefined) {
-          const { packages, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot);
+          const { packages, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot, undefined, this.source);
           this.workspacePackages = packages;
           this.workspaceDiscovery = discovery;
         }
@@ -1453,8 +1456,8 @@ export class ReferenceResolver {
       },
 
       getCppIncludeDirs: () => {
-        if (this.compileDbIncludeDirs === undefined) this.compileDbIncludeDirs = loadCppIncludeDirsFromCompileDB(this.projectRoot);
-        return this.compileDbIncludeDirs ?? (this.layoutIncludeDirs ??= loadCppIncludeDirsHeuristic(this.projectRoot));
+        if (this.compileDbIncludeDirs === undefined) this.compileDbIncludeDirs = loadCppIncludeDirsFromCompileDB(this.projectRoot, this.source);
+        return this.compileDbIncludeDirs ?? (this.layoutIncludeDirs ??= loadCppIncludeDirsHeuristic(this.projectRoot, this.source));
       },
 
       getCargoCrates: () => this.readCargoCrates(),
@@ -3016,7 +3019,7 @@ export class ReferenceResolver {
       if (!parallel) return null;
       const p = ResolverPool.tryCreate(
         parallel.dbPath,
-        this.projectRoot,
+        this.source.describe(),
         parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
         worth,
         parallel.beforePool
@@ -3526,7 +3529,7 @@ export class ReferenceResolver {
     const stage = new SynthesisStage(dbPath);
     let fresh: ReferenceResolver | undefined;
     try {
-      fresh = new ReferenceResolver(this.projectRoot, stage.queries);
+      fresh = new ReferenceResolver(this.source, stage.queries);
       const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, null, backpressure);
       await stage.publish(backpressure);
       return count;
@@ -3597,7 +3600,7 @@ export class ReferenceResolver {
     const files = new Set<string>(this.moduleConfigFiles);
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
     for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
-    return moduleConfigSnapshot(this.projectRoot, files, was);
+    return moduleConfigSnapshot(this.source, files, was);
   }
 
   /** The Cargo workspace's crates, read from disk the first time; every member's manifest joins the snapshot. */
@@ -3640,7 +3643,7 @@ export class ReferenceResolver {
    * php-web-root.ts), else null.
    */
   phpWebRootOf(fromFile: string): string | null {
-    const configured = loadWebRoot(this.projectRoot);
+    const configured = loadWebRoot(this.source);
     if (configured !== null) return configured;
     return this.inferredPhpWebRoots().get(folderOf(fromFile)) ?? null;
   }
@@ -3663,7 +3666,7 @@ export class ReferenceResolver {
    * for a sync to compare with the index's (#3298; see phpWebRootSnapshot).
    */
   getPhpWebRootSnapshot(): string {
-    return phpWebRootSnapshot(loadWebRoot(this.projectRoot), this.inferredPhpWebRoots());
+    return phpWebRootSnapshot(loadWebRoot(this.source), this.inferredPhpWebRoots());
   }
 
   /** Whether files a sync never touched must take another web root (see phpWebRootsMoved). */
@@ -3704,11 +3707,10 @@ export class ReferenceResolver {
     return {
       ...this.context,
       fileExists: (filePath: string) =>
-        PYTHON_TOOL_CONFIGS.has(filePath) ? fs.existsSync(path.join(this.projectRoot, filePath)) : this.context.fileExists(filePath),
+        PYTHON_TOOL_CONFIGS.has(filePath) ? this.source.exists(filePath) : this.context.fileExists(filePath),
       readFile: (filePath: string) => {
         try {
-          const abs = path.join(this.projectRoot, filePath);
-          return fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf-8') : null;
+          return this.source.stat(filePath)?.kind === 'file' ? this.source.readFile(filePath).toString('utf-8') : null;
         } catch {
           return null;
         }
@@ -5121,7 +5123,7 @@ export class ReferenceResolver {
     const key = modules + '\0' + name;
     let installedAs = this.installedNames.get(key);
     if (installedAs === undefined) {
-      const json = readPackageJson(path.join(modules, name, 'package.json'));
+      const json = readPackageJson(path.join(modules, name, 'package.json'), this.source);
       installedAs = typeof json?.name === 'string' ? json.name : '';
       this.installedNames.set(key, installedAs);
     }
@@ -5152,7 +5154,7 @@ export class ReferenceResolver {
     }
     for (const dir of dirs) {
       // Read directly: a sweep of every directory would push source text out of the read cache.
-      const json = readPackageJson(path.join(this.projectRoot, dir, 'package.json'));
+      const json = readPackageJson(path.join(this.projectRoot, dir, 'package.json'), this.source);
       if (!json) continue;
       if (typeof json.name === 'string') names.add(json.name);
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
@@ -5178,7 +5180,7 @@ export class ReferenceResolver {
     const memo = this.searchedModules.get(dir);
     if (memo) return memo;
     let real = path.resolve(this.projectRoot, dir);
-    try { real = fs.realpathSync(real); } catch { /* searched where it is written */ }
+    try { real = realpathVia(this.source, real); } catch { /* searched where it is written */ }
     const found: string[] = [];
     for (let at = real; ; at = path.dirname(at)) {
       if (path.basename(at) !== 'node_modules') found.push(path.join(at, 'node_modules'));
@@ -5209,10 +5211,10 @@ export class ReferenceResolver {
       try {
         let realModules = this.realModulesDirs.get(modules);
         if (realModules === undefined) {
-          realModules = fs.realpathSync(modules);
+          realModules = realpathVia(this.source, modules);
           this.realModulesDirs.set(modules, realModules);
         }
-        const rel = path.relative(path.dirname(realModules), fs.realpathSync(path.join(modules, name)));
+        const rel = path.relative(path.dirname(realModules), realpathVia(this.source, path.join(modules, name)));
         answer = rel.split(path.sep).includes('node_modules');
       } catch { /* a broken link */ }
     }
@@ -5223,7 +5225,7 @@ export class ReferenceResolver {
   private listing(dir: string): Set<string> | null {
     if (this.directoryListings.has(dir)) return this.directoryListings.get(dir)!;
     let names: Set<string> | null = null;
-    try { names = new Set(fs.readdirSync(dir)); } catch { /* not a readable directory */ }
+    try { names = new Set(readDirVia(this.source, dir).map((entry) => entry.name)); } catch { /* not a readable directory */ }
     this.directoryListings.set(dir, names);
     return names;
   }
@@ -5341,7 +5343,7 @@ export function changedRoutes(before: readonly Node[], after: readonly Node[]): 
 /**
  * Create a reference resolver instance
  */
-export function createResolver(projectRoot: string, queries: QueryBuilder): ReferenceResolver {
+export function createResolver(projectRoot: string | FileSource, queries: QueryBuilder): ReferenceResolver {
   const resolver = new ReferenceResolver(projectRoot, queries);
   resolver.initialize();
   return resolver;

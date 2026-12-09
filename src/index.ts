@@ -50,6 +50,7 @@ import type { CallSiteRow } from './graph';
 import { findNamedCopybooks, type NamedCopybook } from './graph/cobol-copybooks';
 import { ContextBuilder, createContextBuilder } from './context';
 import { Mutex, FileLock, escapesRoot } from './utils';
+import { type FileSource, isDiskSource } from './file-source';
 import type { FileWatcher, WatchOptions, PendingFile } from './sync';
 import { LockUnavailableError } from './errors';
 import { EXTRACTION_VERSION } from './extraction/extraction-version';
@@ -95,6 +96,8 @@ export {
   LockUnavailableError,
 } from './errors';
 export { Mutex, FileLock, processInBatches, debounce, throttle, MemoryMonitor } from './utils';
+export { DiskFileSource, createFileSource, toFileSource, isDiskSource } from './file-source';
+export type { FileSource, FileSourceStat, FileSourceDirent, FileSourceDescriptor, FileSourceEntryKind, FileSourceBoundedRead, FileSourceWorktree } from './file-source';
 export type { WatchOptions, PendingFile } from './sync';
 export { FileWatcher, MCPServer } from './lazy-engine';
 
@@ -107,6 +110,15 @@ export interface InitOptions {
 
   /** Progress callback for indexing */
   onProgress?: (progress: IndexProgress) => void;
+
+  /**
+   * Where a full index reads the project's files (see `FileSource`). Defaults
+   * to the project directory on disk. The index itself (`.codegraph/`) stays
+   * under `projectRoot`; `fileSource.root` need not exist. Only `indexAll`
+   * reads through a source that is not the directory on disk: `sync`,
+   * `watch` and the single-file paths refuse to run with one.
+   */
+  fileSource?: FileSource;
 }
 
 /**
@@ -118,6 +130,9 @@ export interface OpenOptions {
 
   /** Whether to run in read-only mode */
   readOnly?: boolean;
+
+  /** Where `indexAll` reads the project's files; see {@link InitOptions.fileSource}. */
+  fileSource?: FileSource;
 }
 
 /**
@@ -194,6 +209,8 @@ export class CodeGraph {
   private db: DatabaseConnection;
   private queries: QueryBuilder;
   private projectRoot: string;
+  /** Where `indexAll` reads the project's files; undefined = the directory on disk at projectRoot. */
+  private fileSource: FileSource | undefined;
   // Assigned via wireLayers() from the constructor (and again on reopen) — the
   // `!` tells TS these are definitely set even though the assignment is one
   // method call away from the constructor body.
@@ -222,11 +239,13 @@ export class CodeGraph {
     db: DatabaseConnection,
     queries: QueryBuilder,
     projectRoot: string,
-    rebuildLock?: FileLock
+    rebuildLock?: FileLock,
+    fileSource?: FileSource
   ) {
     this.db = db;
     this.queries = queries;
     this.projectRoot = projectRoot;
+    this.fileSource = fileSource;
     this.fileLock = rebuildLock ?? new FileLock(
       path.join(getCodeGraphDir(projectRoot), 'codegraph.lock')
     );
@@ -331,7 +350,7 @@ export class CodeGraph {
 
   private get orchestrator(): ExtractionOrchestrator {
     if (!this.builtOrchestrator) {
-      this.builtOrchestrator = new (engine().ExtractionOrchestrator)(this.projectRoot, this.queries);
+      this.builtOrchestrator = new (engine().ExtractionOrchestrator)(this.fileSource ?? this.projectRoot, this.queries);
       // A graph that watches detects again as files change (see watch()).
       if (this.watcher) this.builtOrchestrator.setKeepDetectionContents(true);
     }
@@ -339,7 +358,7 @@ export class CodeGraph {
   }
 
   private get resolver(): ReferenceResolver {
-    return (this.builtResolver ??= engine().createResolver(this.projectRoot, this.queries));
+    return (this.builtResolver ??= engine().createResolver(this.fileSource ?? this.projectRoot, this.queries));
   }
 
   /**
@@ -436,7 +455,7 @@ export class CodeGraph {
     const db = DatabaseConnection.initialize(dbPath);
     const queries = new QueryBuilder(db.getDb());
 
-    const instance = new CodeGraph(db, queries, resolvedRoot);
+    const instance = new CodeGraph(db, queries, resolvedRoot, undefined, options.fileSource);
 
     // Run initial indexing if requested
     if (options.index) {
@@ -505,7 +524,7 @@ export class CodeGraph {
     }
     const queries = new QueryBuilder(db.getDb());
 
-    const instance = new CodeGraph(db, queries, resolvedRoot);
+    const instance = new CodeGraph(db, queries, resolvedRoot, undefined, options.fileSource);
 
     // Sync if requested
     if (options.sync && !options.readOnly) {
@@ -1007,11 +1026,24 @@ export class CodeGraph {
   }
 
   /**
+   * Refuse an operation that reads the project directory on disk (change
+   * detection, the watcher, single-file re-index) on an instance that indexes
+   * through another {@link FileSource}: it would read a different tree than
+   * the index was built from.
+   */
+  private assertDiskSource(operation: string): void {
+    if (this.fileSource && !isDiskSource(this.fileSource)) {
+      throw new Error(`CodeGraph.${operation}() reads the project directory on disk; this instance indexes through a '${this.fileSource.describe().kind}' file source, which only indexAll() supports`);
+    }
+  }
+
+  /**
    * Index specific files
    *
    * Uses a mutex to prevent concurrent indexing operations.
    */
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
+    this.assertDiskSource('indexFiles');
     return this.indexMutex.withLock(async () => {
       try {
         this.fileLock.acquire();
@@ -1174,6 +1206,7 @@ export class CodeGraph {
   }
 
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
+    this.assertDiskSource('sync');
     const {
       ESM_IMPORT_LANGUAGES,
       aliasMayName,
@@ -2141,6 +2174,7 @@ export class CodeGraph {
    * @returns true if watching started successfully
    */
   watch(options: WatchOptions = {}): boolean {
+    this.assertDiskSource('watch');
     if (this.watcher?.isActive()) return true;
 
     this.watcher = new (engine().FileWatcher)(

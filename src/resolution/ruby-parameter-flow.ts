@@ -9,7 +9,8 @@
 import * as path from 'path';
 import type { Node } from '../types';
 import type { Abstention, FlowMethod, FlowParameter, FlowSignature, FlowSite, FlowValue, FollowParameter, ParameterFlowAdapter, ParameterFlowLanguage } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import { contextFileSource, readSourceTextFrom, relativeToSource } from '../file-source';
 import { rubyAncestry, rubyClassMethodOf, rubyConstantQn, rubyMethodsOf } from './name-matcher';
 import { ivarClass } from './ruby-constant-paths';
 import { createYielder } from './cooperative-yield';
@@ -433,6 +434,7 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
 
   adapter(context, methods): ParameterFlowAdapter<RubySignature> {
     const root = context.getProjectRoot();
+    const fileSource = contextFileSource(context);
     const texts = new Map<string, string>();
     const sources = new Map<string, SourceLines>();
     const signatures = new Map<string, RubySignature | null>();
@@ -444,7 +446,7 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
     /** A file's text; nothing for one extraction wouldn't take, or that can't be read. */
     const readText = (file: string): string => {
       try {
-        const text = readSourceText(path.join(root, file)) ?? '';
+        const text = readSourceTextFrom(fileSource, relativeToSource(fileSource, path.join(root, file))) ?? '';
         // It can have grown since the check.
         return text.length > MAX_SOURCE_FILE_SIZE_BYTES ? '' : text;
       } catch {

@@ -35,7 +35,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { logDebug } from '../errors';
-import { readRegularFileSync } from '../file-limits';
+import { type FileSource, readDirVia, readTextVia, statVia } from '../file-source';
 import { escapesRoot } from '../utils';
 
 export interface WorkspacePackages {
@@ -140,24 +140,26 @@ export function loadWorkspacePackages(projectRoot: string, knownManifests?: read
  */
 export function loadWorkspacePackagesAndManifests(
   projectRoot: string,
-  knownManifests?: readonly string[]
+  knownManifests?: readonly string[],
+  /** Where the manifests are read: the directory on disk when not given. */
+  source?: FileSource
 ): { packages: WorkspacePackages | null; discovery: ManifestDiscovery | null } {
-  const discovery = knownManifests ? null : discoverManifests(projectRoot);
-  return { packages: loadWithManifests(projectRoot, knownManifests ?? discovery!.manifests), discovery };
+  const discovery = knownManifests ? null : discoverManifests(projectRoot, source);
+  return { packages: loadWithManifests(projectRoot, knownManifests ?? discovery!.manifests, source), discovery };
 }
 
-function loadWithManifests(projectRoot: string, manifests: readonly string[]): WorkspacePackages | null {
+function loadWithManifests(projectRoot: string, manifests: readonly string[], source?: FileSource): WorkspacePackages | null {
   const byName = new Map<string, string>();
 
-  const patterns = readWorkspaceGlobs(projectRoot);
+  const patterns = readWorkspaceGlobs(projectRoot, source);
   // What a negated glob matches (`!examples/with-nx`, pnpm's `!**/example`) is
   // no member, wherever the glob is listed.
   const excluded = patterns.filter((p) => p.startsWith('!')).map((p) => p.slice(1));
   for (const pattern of patterns) {
     if (pattern.startsWith('!')) continue;
-    for (const dir of expandWorkspaceGlob(projectRoot, pattern)) {
+    for (const dir of expandWorkspaceGlob(projectRoot, pattern, source)) {
       if (excluded.some((x) => workspaceGlobMatches(x, dir))) continue;
-      const pkgName = readPackageName(path.join(projectRoot, dir));
+      const pkgName = readPackageName(path.join(projectRoot, dir), source);
       // First declaration wins — workspace patterns are tried in order.
       if (pkgName && !byName.has(pkgName)) byName.set(pkgName, dir);
     }
@@ -169,12 +171,12 @@ function loadWithManifests(projectRoot: string, manifests: readonly string[]): W
   // (`import { CartRepository } from "data"`). Same monorepo problem as npm
   // workspaces, different manifest. An npm package does the same with
   // `"acme-shared": "file:../common"` and no root `workspaces` (#2456).
-  const { ohpm, npm, workspaceRoots } = collectPathDeps(projectRoot, manifests);
+  const { ohpm, npm, workspaceRoots } = collectPathDeps(projectRoot, manifests, source);
   const entryByName = new Map<string, string>();
   for (const [name, dir] of ohpm) {
     if (byName.has(name)) continue;
     byName.set(name, dir);
-    const entry = readOhpmMain(projectRoot, dir);
+    const entry = readOhpmMain(projectRoot, dir, source);
     if (entry) entryByName.set(name, entry);
   }
   for (const [name, dir] of npm.get('') ?? []) {
@@ -194,7 +196,7 @@ function loadWithManifests(projectRoot: string, manifests: readonly string[]): W
   const packageDirs = new Set(byName.values());
   for (const names of npm.values()) for (const dir of names.values()) packageDirs.add(dir);
   for (const dir of packageDirs) {
-    const entries = readPackageEntries(projectRoot, dir);
+    const entries = readPackageEntries(projectRoot, dir, source);
     if (entries) entriesByDir.set(dir, entries);
   }
 
@@ -239,10 +241,10 @@ function browserTargets(value: unknown): string[] {
 const MAIN_FIELDS = ['source', 'module', 'main', 'types', 'typings'];
 
 /** Read a package's declared entries (see PackageEntries); null when its manifest declares none. */
-function readPackageEntries(projectRoot: string, dirRel: string): PackageEntries | null {
+function readPackageEntries(projectRoot: string, dirRel: string, source?: FileSource): PackageEntries | null {
   let pkg: Record<string, unknown> | null;
   try {
-    pkg = JSON.parse(readRegularFileSync(path.join(projectRoot, dirRel, 'package.json'), 'utf-8')) as Record<string, unknown> | null;
+    pkg = JSON.parse(readTextVia(source, path.join(projectRoot, dirRel, 'package.json'))) as Record<string, unknown> | null;
   } catch {
     return null;
   }
@@ -290,12 +292,12 @@ function packageTarget(projectRoot: string, dirRel: string, target: string): str
  * `main`, normalized to a projectRoot-relative posix path. Null when the
  * manifest or field is missing/escaping.
  */
-function readOhpmMain(projectRoot: string, dirRel: string): string | null {
+function readOhpmMain(projectRoot: string, dirRel: string, source?: FileSource): string | null {
   let parsed: unknown;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     parsed = require('jsonc-parser').parse(
-      readRegularFileSync(path.join(projectRoot, dirRel, OHPM_MANIFEST), 'utf-8')
+      readTextVia(source, path.join(projectRoot, dirRel, OHPM_MANIFEST))
     );
   } catch {
     return null;
@@ -353,7 +355,7 @@ export interface ManifestDiscovery {
 }
 
 /** Walk the project for manifests: breadth-first, bounded and pruned as described above. */
-export function discoverManifests(projectRoot: string): ManifestDiscovery {
+export function discoverManifests(projectRoot: string, source?: FileSource): ManifestDiscovery {
   const manifests: string[] = [];
   const queue: Array<{ rel: string; depth: number }> = [{ rel: '', depth: 0 }];
   let visited = 0;
@@ -365,14 +367,14 @@ export function discoverManifests(projectRoot: string): ManifestDiscovery {
       visited = OHPM_WALK_DIR_BUDGET;
       break;
     }
-    let entries: fs.Dirent[];
+    let entries: ReturnType<typeof readDirVia>;
     try {
-      entries = fs.readdirSync(path.join(projectRoot, rel), { withFileTypes: true });
+      entries = readDirVia(source, path.join(projectRoot, rel));
     } catch {
       continue;
     }
     for (const e of entries) {
-      if (e.isDirectory()) {
+      if (e.kind === 'directory') {
         if (depth >= OHPM_WALK_MAX_DEPTH) continue;
         if (e.name.startsWith('.') || OHPM_SKIP_DIRS.has(e.name)) continue;
         queue.push({ rel: rel ? `${rel}/${e.name}` : e.name, depth: depth + 1 });
@@ -597,7 +599,7 @@ export function trustedManifestList(projectRoot: string, stamp: ManifestStamp | 
   return stamp.walk;
 }
 
-function collectPathDeps(projectRoot: string, manifests: readonly string[]): { ohpm: Map<string, string>; npm: Map<string, Map<string, string>>; workspaceRoots: string[] } {
+function collectPathDeps(projectRoot: string, manifests: readonly string[], source?: FileSource): { ohpm: Map<string, string>; npm: Map<string, Map<string, string>>; workspaceRoots: string[] } {
   const ohpm = new Map<string, string>();
   const ambiguous = new Set<string>();
   const npm = new Map<string, Map<string, string>>();
@@ -609,13 +611,13 @@ function collectPathDeps(projectRoot: string, manifests: readonly string[]): { o
     const file = manifest.slice(slash + 1);
     const abs = path.join(projectRoot, rel);
     if (file === NPM_MANIFEST) {
-      if (rel !== '' && readWorkspaceGlobs(abs).length > 0) workspaceRoots.push(rel);
+      if (rel !== '' && readWorkspaceGlobs(abs, source).length > 0) workspaceRoots.push(rel);
       const deps = new Map<string, string>();
-      for (const [name, target] of readNpmPathDeps(path.join(abs, NPM_MANIFEST))) {
+      for (const [name, target] of readNpmPathDeps(path.join(abs, NPM_MANIFEST), source)) {
         const targetAbs = path.resolve(abs, target);
         const targetRel = path.relative(projectRoot, targetAbs).replace(/\\/g, '/');
         if (targetRel === '' || targetRel.startsWith('..') || path.isAbsolute(targetRel)) continue;
-        if (/(?:^|\/)node_modules(?:\/|$)/.test(targetRel) || !isDirectory(targetAbs)) continue;
+        if (/(?:^|\/)node_modules(?:\/|$)/.test(targetRel) || !isDirectory(targetAbs, source)) continue;
         deps.set(name, targetRel);
       }
       if (deps.size > 0) npm.set(rel, deps);
@@ -623,7 +625,7 @@ function collectPathDeps(projectRoot: string, manifests: readonly string[]): { o
     }
     if (file !== OHPM_MANIFEST) continue;
 
-    const deps = readOhpmFileDeps(path.join(abs, OHPM_MANIFEST));
+    const deps = readOhpmFileDeps(path.join(abs, OHPM_MANIFEST), source);
     for (const [name, target] of deps) {
       const targetAbs = path.resolve(abs, target);
       const targetRel = path.relative(projectRoot, targetAbs).replace(/\\/g, '/');
@@ -641,19 +643,19 @@ function collectPathDeps(projectRoot: string, manifests: readonly string[]): { o
   return { ohpm, npm, workspaceRoots };
 }
 
-function isDirectory(abs: string): boolean {
+function isDirectory(abs: string, source?: FileSource): boolean {
   try {
-    return fs.statSync(abs).isDirectory();
+    return statVia(source, abs)?.kind === 'directory';
   } catch {
     return false;
   }
 }
 
 /** A package.json's dependencies on a path (`file:`, `link:`, `portal:`), from every dependency field → [name, target]. */
-function readNpmPathDeps(manifestAbs: string): Array<[string, string]> {
+function readNpmPathDeps(manifestAbs: string, source?: FileSource): Array<[string, string]> {
   let pkg: Record<string, unknown> | null;
   try {
-    pkg = JSON.parse(readRegularFileSync(manifestAbs, 'utf-8')) as Record<string, unknown> | null;
+    pkg = JSON.parse(readTextVia(source, manifestAbs)) as Record<string, unknown> | null;
   } catch {
     return [];
   }
@@ -671,14 +673,14 @@ function readNpmPathDeps(manifestAbs: string): Array<[string, string]> {
 }
 
 /** Parse one oh-package.json5's dependencies → [name, file-target] pairs. */
-function readOhpmFileDeps(manifestAbs: string): Array<[string, string]> {
+function readOhpmFileDeps(manifestAbs: string, source?: FileSource): Array<[string, string]> {
   const out: Array<[string, string]> = [];
   let parsed: unknown;
   try {
     // JSON5 tolerates comments and trailing commas; jsonc-parser (already a
     // dependency, used by the opencode installer target) handles both.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    parsed = require('jsonc-parser').parse(readRegularFileSync(manifestAbs, 'utf-8'));
+    parsed = require('jsonc-parser').parse(readTextVia(source, manifestAbs));
   } catch {
     return out;
   }
@@ -859,14 +861,14 @@ export function workspacePackageDirOf(ws: WorkspacePackages, file: string): stri
 }
 
 /** Read workspace glob patterns from package.json + pnpm-workspace.yaml. */
-function readWorkspaceGlobs(projectRoot: string): string[] {
+function readWorkspaceGlobs(projectRoot: string, source?: FileSource): string[] {
   const out: string[] = [];
 
   // package.json `workspaces` (npm / yarn / bun): array, or Yarn's
   // `{ packages: [...], nohoist: [...] }` object form.
   try {
     const pkg = JSON.parse(
-      readRegularFileSync(path.join(projectRoot, 'package.json'), 'utf-8')
+      readTextVia(source, path.join(projectRoot, 'package.json'))
     );
     const ws = pkg?.workspaces;
     if (Array.isArray(ws)) {
@@ -881,7 +883,7 @@ function readWorkspaceGlobs(projectRoot: string): string[] {
   // pnpm-workspace.yaml `packages:` list. Parsed with a minimal line
   // scanner so we don't pull in a YAML dependency.
   try {
-    const yaml = readRegularFileSync(path.join(projectRoot, 'pnpm-workspace.yaml'), 'utf-8');
+    const yaml = readTextVia(source, path.join(projectRoot, 'pnpm-workspace.yaml'));
     out.push(...parsePnpmPackages(yaml));
   } catch {
     /* no pnpm-workspace.yaml */
@@ -948,7 +950,7 @@ const GLOB_DIR_BUDGET = 10_000;
  * from reading as an outside package's, and the name matcher then bound its
  * names to unrelated project code (#3093).
  */
-function expandWorkspaceGlob(projectRoot: string, pattern: string): string[] {
+function expandWorkspaceGlob(projectRoot: string, pattern: string, source?: FileSource): string[] {
   const norm = pattern.replace(/\\/g, '/').replace(/\/+$/, '');
   if (path.isAbsolute(norm) || escapesRoot(path.posix.normalize(norm))) return [];
   const glob = compileGlob(norm);
@@ -970,8 +972,8 @@ function expandWorkspaceGlob(projectRoot: string, pattern: string): string[] {
       }
       let names: string[];
       try {
-        names = fs.readdirSync(path.join(projectRoot, rel), { withFileTypes: true })
-          .filter((e) => e.isDirectory())
+        names = readDirVia(source, path.join(projectRoot, rel))
+          .filter((e) => e.kind === 'directory')
           .map((e) => e.name)
           .sort();
       } catch {
@@ -1048,9 +1050,9 @@ function globClosure(glob: GlobSegment[], states: Set<number>): Set<number> {
 }
 
 /** Read the `name` field from a member directory's package.json. */
-function readPackageName(dirAbs: string): string | null {
+function readPackageName(dirAbs: string, source?: FileSource): string | null {
   try {
-    const pkg = JSON.parse(readRegularFileSync(path.join(dirAbs, 'package.json'), 'utf-8'));
+    const pkg = JSON.parse(readTextVia(source, path.join(dirAbs, 'package.json')));
     return typeof pkg?.name === 'string' && pkg.name ? pkg.name : null;
   } catch {
     return null;
