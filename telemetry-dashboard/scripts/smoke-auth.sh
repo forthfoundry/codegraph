@@ -201,6 +201,9 @@ cp .dev.vars "$DEV_VARS_BACKUP"
 sed 's/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD="rotated-password"/' "$DEV_VARS_BACKUP" >.dev.vars
 kill "$DEV_PID" 2>/dev/null
 wait "$DEV_PID" 2>/dev/null
+# miniflare 5 keeps the sign-in rate limiter's counts on disk across restarts; clear them, so the next
+# checks test the rotated password rather than the cap the attempts above used up.
+rm -rf .wrangler/state/v3/ratelimit
 npx wrangler dev --port "$DASH_PORT" --ip 127.0.0.1 >"$LOG" 2>&1 &
 DEV_PID=$!
 for _ in $(seq 1 90); do
